@@ -335,7 +335,7 @@ dialog textarea{width:100%;min-height:120px;padding:8px}
 <body>
 <div class="app">
   <div class="topbar">
-    <div class="brand">CV Waste Web · LiteRT <span class="badge">Build 2026-10-20 · Vertex preview</span></div>
+    <div class="brand">CV Waste Web · LiteRT <span class="badge">Build 2026-12-01 · Lazy loading</span></div>
     <label class="small" for="taskMode">Task</label>
     <select id="taskMode" title="Annotation format for the current dataset">
       <option value="detect">Detection · BBOX</option>
@@ -768,6 +768,11 @@ let directoryHandle=null;
 let labelsDirectoryHandle=null;
 let saveDirectoryHandle=null;
 let records=[]; // image records; annotations are BBOX or polygon arrays depending on projectMode
+const IMAGE_CACHE_LIMIT=8;
+const LABEL_MODE_SAMPLE_LIMIT=8;
+const decodedCache=new Map(); // insertion order = least recently used first
+let imageListDataset=null,imageListReview=false,imageListIndices=[],imageListRows=new Map(),imageListSelected=-1;
+let prefetchSequence=0;
 let exampleMode=false;
 let exampleLoading=false;
 let preExampleClasses=null;
@@ -1025,7 +1030,7 @@ function setProjectMode(next,{force=false,silent=false}={}){
   if(next!=="detect"&&next!=="segment")return false;
   if(next===projectMode){updateTaskUI();return true}
 
-  const hasData=records.some(r=>r.annotations.length||r.dirty||r.pendingLabelText!==null);
+  const hasData=records.some(r=>r.annotations.length||r.dirty||r.pendingLabelSource!==null);
   if(hasData&&!force){
     const ok=confirm(
       `Switch annotation task from ${projectMode==="detect"?"Detection":"Segmentation"} to `+
@@ -1035,7 +1040,7 @@ function setProjectMode(next,{force=false,silent=false}={}){
     if(!ok){els.taskMode.value=reviewTaskSelected?"review":projectMode;return false}
     for(const r of records){
       r.annotations=[];r.confidences=[];r.dirty=false;
-      r.lastSavedAnnotations=[];r.lastSavedConfidences=[];r.pendingLabelText=null;
+      r.lastSavedAnnotations=[];r.lastSavedConfidences=[];r.pendingLabelSource=null;r.labelModeMismatch=false;
     }
   }
 
@@ -1186,7 +1191,7 @@ async function filesFromDirectory(handle){
   for await(const [name,h] of handle.entries()){
     if(h.kind==="file"){
       const e=ext(name);
-      if(IMAGE_FILE_EXTENSIONS.has(e)||e===".txt")out.push(await h.getFile());
+      if(IMAGE_FILE_EXTENSIONS.has(e)||e===".txt")out.push({name,handle:h});
     }
   }
   return out;
@@ -1196,7 +1201,7 @@ async function labelFilesFromDirectory(handle){
   async function walk(dir){
     for await(const [name,h] of dir.entries()){
       if(h.kind==="file"){
-        if(ext(name)===".txt")out.push(await h.getFile());
+        if(ext(name)===".txt")out.push({name,handle:h});
       }else if(h.kind==="directory"){
         await walk(h);
       }
@@ -1318,86 +1323,101 @@ async function openExampleFolder(){
 els.welcomeExampleFolderBtn.onclick=openExampleFolder;
 els.saveFolderBtn.onclick=()=>chooseSaveDirectory();
 
-async function applyLabelsFiles(files,sourceName="separate folder"){
-  if(!records.length){
-    status("Load images before selecting a separate labels folder.");
-    return false;
+// Local descriptors carry handles, imported files are already File objects.
+async function openFileSource(source){
+  if(source.handle)return await source.handle.getFile();
+  if(source.exampleUrl){
+    const response=await fetch(source.exampleUrl);
+    if(!response.ok)throw new Error(`Example download HTTP ${response.status}`);
+    return new File([await response.blob()],source.name);
   }
-
-  if(records.some(r=>r.dirty)){
-    const ok=confirm("Loading labels from another folder will replace unsaved in-memory annotations. Continue?");
-    if(!ok)return false;
-  }
-
-  const txtFiles=files.filter(f=>ext(f.name)===".txt"&&f.name.toLowerCase()!=="class_names.txt");
-  if(!txtFiles.length){
-    status(`No YOLO .txt label files found in ${sourceName}. Existing annotations were kept.`);
-    return false;
-  }
-
-  // Match Windows/Chromium folder selections robustly: basename matching is case-insensitive.
-  const txtMap=new Map();
-  for(const f of txtFiles)txtMap.set(labelKey(f.name),f);
-
-  const txtTexts=new Map();
+  return source;
+}
+async function readLabelSource(source){return await (await openFileSource(source)).text()}
+function makeLabelMap(files){
+  return new Map(files.filter(f=>ext(f.name)===".txt"&&f.name.toLowerCase()!=="class_names.txt")
+    .map(f=>[labelKey(f.name),f]));
+}
+// Bound startup I/O; prioritize the image that will actually be displayed.
+// A sample is not a full dataset validation. Never change task during navigation.
+async function sampleLabelModes(sources,preferred){
+  const unique=[...new Set([preferred,...sources].filter(Boolean))].slice(0,LABEL_MODE_SAMPLE_LIMIT);
+  const texts=new Map(),kinds=new Set();
+  await Promise.all(unique.map(async source=>{
+    try{
+      const t=await readLabelSource(source);texts.set(source,t);
+      for(const k of annotationKindsFromText(t))kinds.add(k);
+    }catch(e){console.warn(`Label sample skipped: ${source.name}`,e)}
+  }));
+  return {texts,kinds};
+}
+function annotationKindsFromText(text){
   const kinds=new Set();
-  for(const [key,f] of txtMap){
-    const t=await f.text();
-    txtTexts.set(key,t);
-    const k=annotationKindFromText(t);
-    if(k)kinds.add(k);
+  for(const line of text.split(/\r?\n/)){
+    const k=annotationKindFromText(line);if(k)kinds.add(k);
   }
-
-  // Verify that this really is the label folder for the currently loaded images BEFORE clearing anything.
-  const matchingRecords=records.filter(r=>txtTexts.has(labelKey(r.name)));
-  if(!matchingRecords.length){
-    const imageExample=records[0]?.name||"(none)";
-    const labelExample=txtFiles[0]?.name||"(none)";
-    status(`No label filenames matched the loaded images. Example image: ${imageExample} · example label: ${labelExample}. Existing annotations were kept.`);
+  return kinds;
+}
+function attachLabel(r,text){
+  parseYoloText(text,r);
+  r.labelModeMismatch=[...annotationKindsFromText(text)].some(k=>k!==projectMode);
+  r.lastSavedAnnotations=r.annotations.map(a=>a.slice());
+  r.lastSavedConfidences=r.confidences.slice();
+}
+async function readClassNames(files){
+  const classFile=files.find(f=>f.name.toLowerCase()==="class_names.txt");
+  if(!classFile)return null;
+  const names=(await readLabelSource(classFile)).split(/\r?\n|,/).map(s=>s.trim()).filter(Boolean);
+  return names.length?names:null;
+}
+function applyClassNames(names){
+  if(names){classNames=names;regenColors();updateClassUI();savePrefs()}
+}
+function sampledLabelNotice(kinds){
+  return kinds.size>1?" Mixed formats in sample; task retained. Incompatible labels are protected from automatic saving.":
+    kinds.size===0?" No annotation format detected in sample; selected task retained.":" Task inferred from a bounded label sample.";
+}
+async function applyLabelsFiles(files,sourceName="separate folder"){
+  const dataset=records;
+  if(!dataset.length){status("Load images before selecting a separate labels folder.");return false}
+  const dirtyAtStart=dataset.some(r=>r.dirty);
+  if(dirtyAtStart&&!confirm("Loading labels from another folder will replace unsaved in-memory annotations. Continue?"))return false;
+  const txtMap=makeLabelMap(files);
+  if(!txtMap.size){status(`No YOLO .txt label files found in ${sourceName}. Existing annotations were kept.`);return false}
+  const matching=dataset.filter(r=>txtMap.has(labelKey(r.name)));
+  if(!matching.length){
+    status(`No label filenames matched the loaded images. Example image: ${dataset[0].name} · example label: ${txtMap.values().next().value.name}. Existing annotations were kept.`);
     return false;
   }
-
-  // A homogeneous external label folder defines the annotation task.
+  const {texts,kinds}=await sampleLabelModes(matching.map(r=>txtMap.get(labelKey(r.name))),txtMap.get(labelKey(rec()?.name||"")));
+  const names=await readClassNames(files);
+  // Read the displayed label before replacing any annotation state. If navigation
+  // occurred during I/O, follow the new current image instead of applying stale text.
+  let active,activeText;
+  do{
+    if(records!==dataset)return false;
+    active=rec();
+    const source=active&&txtMap.get(labelKey(active.name));
+    activeText=source?(texts.has(source)?texts.get(source):await readLabelSource(source)):null;
+  }while(active!==rec());
+  if(records!==dataset)return false;
+  // Protect edits made while the sample was loading as well.
+  if(!dirtyAtStart&&dataset.some(r=>r.dirty)&&!confirm("Replace the current in-memory annotation edits with the selected label folder?"))return false;
+  navigationSequence++;prefetchSequence++;
   if(kinds.size===1)setProjectMode([...kinds][0],{force:true,silent:true});
-
-  const classFile=files.find(f=>f.name.toLowerCase()==="class_names.txt");
-  if(classFile){
-    const t=await classFile.text();
-    const names=t.split(/\r?\n|,/).map(s=>s.trim()).filter(Boolean);
-    if(names.length){classNames=names;regenColors();updateClassUI();savePrefs()}
+  applyClassNames(names);
+  for(const r of dataset){
+    const source=txtMap.get(labelKey(r.name))||null;
+    r.annotations=[];r.confidences=[];r.dirty=false;r.labelModeMismatch=false;
+    r.lastSavedAnnotations=[];r.lastSavedConfidences=[];
+    r.pendingLabelSource=source;
+    if(r===active&&activeText!==null){attachLabel(r,activeText);r.pendingLabelSource=null}
   }
-
-  let matched=0,parsed=0;
-  for(const r of records){
-    const text=txtTexts.get(labelKey(r.name));
-    r.annotations=[];
-    r.confidences=[];
-    r.pendingLabelText=text!==undefined?text:null;
-    if(text!==undefined){
-      matched++;
-      parsed+=countYoloTextAnnotations(text,projectMode);
-      // Already-viewed images have dimensions, so update them immediately.
-      // Unopened images keep the tiny label text pending until their image is decoded.
-      if(r.bitmap){
-        parseYoloText(text,r);
-        r.pendingLabelText=null;
-      }
-    }
-    r.dirty=false;
-    r.lastSavedAnnotations=r.annotations.map(a=>a.slice());
-    r.lastSavedConfidences=r.confidences.slice();
-  }
-
   cancelDraftPolygon(false);
   selected=null;selectedVertex=null;multi.clear();undoStack=[];mode="select";
-  setLabelsSourceLabel(sourceName);
-  refreshAll();
-
-  if(kinds.size>1){
-    status(`Loaded labels for ${matched}/${records.length} images (${parsed} annotations) from ${sourceName}. Mixed BBOX/segmentation labels found; current ${projectMode==="detect"?"BBOX":"segmentation"} mode was retained.`);
-  }else{
-    status(`Loaded labels for ${matched}/${records.length} images (${parsed} annotations) from ${sourceName} · ${projectMode==="detect"?"Detection / BBOX":"Segmentation / Polygon"}.`);
-  }
+  setLabelsSourceLabel(sourceName);refreshAll();
+  status(`Indexed labels for ${matching.length}/${dataset.length} images from ${sourceName}. Labels load on demand.`+sampledLabelNotice(kinds)+(active?.labelModeMismatch?" Current label contains incompatible annotations; saving requires confirmation.":""));
+  if(active)prefetchNextImage(current);
   return true;
 }
 
@@ -1520,120 +1540,129 @@ async function decodeTiffBitmap(file){
   return await createImageBitmap(canvas);
 }
 
-async function ensureRecordDecoded(r,{showOverlay=true,immediate=false}={}){
-  if(!r||r.bitmap)return true;
-
-  let overlayShown=false;
-  let overlayTimer=null;
-  const revealOverlay=()=>{
-    if(r.bitmap)return;
-    showLoading("Loading image…",r.name);
-    overlayShown=true;
-  };
-
-  if(showOverlay){
-    if(immediate)revealOverlay();
-    else overlayTimer=setTimeout(revealOverlay,120);
+function releaseBitmap(r){
+  if(r.bitmap){r.bitmap.close();r.bitmap=null}
+  clearGammaCache(r);decodedCache.delete(r);
+}
+function touchBitmap(r){if(r.bitmap){decodedCache.delete(r);decodedCache.set(r,true)}}
+function trimImageCache(){
+  for(const r of decodedCache.keys()){
+    if(r.retired&&!r.cachePins&&!r.decodePromise)releaseBitmap(r);
   }
-
+  while(decodedCache.size>IMAGE_CACHE_LIMIT){
+    const victim=[...decodedCache.keys()].find(r=>r!==rec()&&!r.cachePins&&!r.decodePromise);
+    if(!victim)break;
+    releaseBitmap(victim);
+  }
+}
+function pinRecord(r){r.cachePins=(r.cachePins||0)+1}
+function unpinRecord(r){r.cachePins=Math.max(0,(r.cachePins||0)-1);trimImageCache()}
+function retireDataset(dataset){
+  for(const r of dataset){r.retired=true;if(!r.cachePins&&!r.decodePromise)releaseBitmap(r)}
+  trimImageCache();
+}
+async function ensureRecordDecoded(r,{showOverlay=true,immediate=false}={}){
+  if(!r||r.retired)return false;
+  if(r.bitmap&&!r.pendingLabelSource){touchBitmap(r);return true}
+  let overlayShown=false,overlayTimer=null;
+  const revealOverlay=()=>{
+    if(r.retired||(r.bitmap&&!r.pendingLabelSource))return;
+    showLoading("Loading image and label…",r.name);overlayShown=true;
+  };
+  if(showOverlay){if(immediate)revealOverlay();else overlayTimer=setTimeout(revealOverlay,120)}
   try{
     if(!r.decodePromise){
       r.decodePromise=(async()=>{
-        if(r.file.exampleUrl){
-          const response=await fetch(r.file.exampleUrl);
-          if(!response.ok)throw new Error(`Example download HTTP ${response.status}`);
-          const blob=await response.blob();
-          r.file=new File([blob],r.name,{type:blob.type||"application/octet-stream"});
+        // Resolve image bytes only at first display/prefetch (or after eviction).
+        if(!r.bitmap){
+          const file=await openFileSource(r.file);
+          const bm=TIFF_FILE_EXTENSIONS.has(ext(r.name))?await decodeTiffBitmap(file):await createImageBitmap(file);
+          if(r.retired){bm.close();return false}
+          r.bitmap=bm;r.width=bm.width;r.height=bm.height;
+          touchBitmap(r);
         }
-        const bm=TIFF_FILE_EXTENSIONS.has(ext(r.file.name))
-          ?await decodeTiffBitmap(r.file)
-          :await createImageBitmap(r.file);
-        r.bitmap=bm;
-        r.width=bm.width;
-        r.height=bm.height;
-
-        if(r.pendingLabelText!==null){
-          parseYoloText(r.pendingLabelText,r);
-          r.pendingLabelText=null;
-          r.lastSavedAnnotations=r.annotations.map(a=>a.slice());
-          r.lastSavedConfidences=r.confidences.slice();
+        // A label-folder/task change can invalidate a pending read. Do not apply
+        // the old result, and never reread already edited/saved annotations.
+        while(r.pendingLabelSource&&!r.retired){
+          const source=r.pendingLabelSource;
+          let text;
+          try{text=await readLabelSource(source)}catch(e){
+            if(r.pendingLabelSource!==source)continue;
+            throw e;
+          }
+          if(r.pendingLabelSource!==source||r.retired)continue;
+          attachLabel(r,text);r.pendingLabelSource=null;
         }
-        return true;
-      })().finally(()=>{r.decodePromise=null});
+        return !r.retired;
+      })().finally(()=>{r.decodePromise=null;trimImageCache()});
     }
-    await r.decodePromise;
-    return true;
+    const ok=await r.decodePromise;
+    if(ok)touchBitmap(r);
+    return ok;
   }finally{
     if(overlayTimer)clearTimeout(overlayTimer);
     if(overlayShown)hideLoading();
   }
 }
-
 function prefetchNextImage(idx){
-  const nextRecord=records[idx+1];
-  if(!nextRecord||nextRecord.bitmap||nextRecord.decodePromise)return;
-  const run=()=>ensureRecordDecoded(nextRecord,{showOverlay:false}).catch(e=>{
-    console.warn(`Background image preload failed for ${nextRecord.name}:`,e);
-  });
+  const dataset=records,seq=++prefetchSequence;
+  const indices=reviewActive?[reviewNextIndex(idx,1),reviewNextIndex(idx,-1)]:[idx+1,idx-1];
+  const run=async()=>{
+    for(const i of indices){
+      if(seq!==prefetchSequence||dataset!==records||current!==idx)return;
+      const r=dataset[i];if(!r||(r.bitmap&&!r.pendingLabelSource))continue;
+      pinRecord(r);
+      try{await ensureRecordDecoded(r,{showOverlay:false})}catch(e){console.warn(`Background image preload failed for ${r.name}:`,e)}
+      finally{unpinRecord(r)}
+    }
+  };
   if("requestIdleCallback" in window)requestIdleCallback(run,{timeout:1200});
   else setTimeout(run,250);
 }
-
 async function loadFiles(files,fromDirectory=false){
   if(!files.length){hideLoading();return}
   const imageFiles=files.filter(f=>IMAGE_FILE_EXTENSIONS.has(ext(f.name))).sort((a,b)=>natural(a.name,b.name));
   if(!imageFiles.length){hideLoading();status("No PNG, JPG, JPEG, BMP, TIF or TIFF images found.");return}
-
-  showLoading("Loading image folder…",`Preparing ${imageFiles.length} image records`);
+  showLoading("Indexing image folder…",`Preparing ${imageFiles.length} image references`);
   await new Promise(requestAnimationFrame);
-
   try{
-    const txtFiles=files.filter(f=>ext(f.name)===".txt"&&f.name.toLowerCase()!=="class_names.txt");
-    const txtMap=new Map(txtFiles.map(f=>[labelKey(f.name),f]));
-    const txtTexts=new Map();
-    const kinds=new Set();
-
-    for(const [key,f] of txtMap){
-      const t=await f.text();txtTexts.set(key,t);
-      const k=annotationKindFromText(t);if(k)kinds.add(k);
-    }
-    if(kinds.size===1)setProjectMode([...kinds][0],{force:true,silent:true});
-
-    const classFile=files.find(f=>f.name.toLowerCase()==="class_names.txt");
-    if(classFile){
-      const t=await classFile.text();
-      const names=t.split(/\r?\n|,/).map(s=>s.trim()).filter(Boolean);
-      if(names.length){classNames=names;regenColors();updateClassUI();savePrefs()}
-    }
-
-    // Keep only lightweight File objects and label text here. Pixel decoding is lazy:
-    // the current image is decoded on first display, then the next image is prefetched while idle.
+    const txtMap=makeLabelMap(files);
     const newRecords=imageFiles.map(file=>({
       file,name:file.name,relativePath:file.webkitRelativePath||file.name,stem:stem(file.name),bitmap:null,width:0,height:0,decodePromise:null,
-      pendingLabelText:txtTexts.has(labelKey(file.name))?txtTexts.get(labelKey(file.name)):null,
-      annotations:[],confidences:[],dirty:false,
-      lastSavedAnnotations:[],lastSavedConfidences:[]
+      pendingLabelSource:txtMap.get(labelKey(file.name))||null,labelModeMismatch:false,cachePins:0,retired:false,
+      annotations:[],confidences:[],dirty:false,lastSavedAnnotations:[],lastSavedConfidences:[]
     }));
-
-    records=newRecords;resetReview();current=-1;selected=null;selectedVertex=null;multi.clear();undoStack=[];
-    hideLoading();
-    await showRecord(0,false,{immediateLoad:true});
-    const restoredPosition=restoreSessionImagePosition();
+    const initialIndex=sessionImageIndex(newRecords);
+    const target=newRecords[initialIndex>=0?initialIndex:0];
+    const {texts,kinds}=await sampleLabelModes(newRecords.map(r=>r.pendingLabelSource),target.pendingLabelSource);
+    const names=await readClassNames(files);
+    // Resolve only the first image and its label before committing the dataset.
+    // A failed read leaves the previous task, classes and dataset unchanged.
+    const initialLabelSource=target.pendingLabelSource;
+    target.pendingLabelSource=null;
+    pinRecord(target);
+    try{
+      const initialText=initialLabelSource?(texts.has(initialLabelSource)?texts.get(initialLabelSource):await readLabelSource(initialLabelSource)):null;
+      await ensureRecordDecoded(target,{showOverlay:false});
+      if(kinds.size===1)setProjectMode([...kinds][0],{force:true,silent:true});
+      applyClassNames(names);
+      if(initialText!==null)attachLabel(target,initialText);
+      navigationSequence++;prefetchSequence++;
+      const old=records;records=newRecords;current=-1;retireDataset(old);
+      resetReview();selected=null;selectedVertex=null;multi.clear();undoStack=[];
+      hideLoading();
+      await showRecord(initialIndex>=0?initialIndex:0,false,{immediateLoad:true});
+    }catch(e){if(records!==newRecords){target.retired=true}throw e}
+    finally{unpinRecord(target)}
+    let notice=`Indexed ${records.length} images · ${projectMode==="detect"?"Detection / BBOX":"Segmentation / Polygon"}. Images and labels load on demand.`+sampledLabelNotice(kinds);
     if(pendingSessionRestore?.folders?.working?.name&&directoryHandle&&pendingSessionRestore.folders.working.name!==directoryHandle.name){
-      status(`Session expected working folder “${pendingSessionRestore.folders.working.name}”, but “${directoryHandle.name}” was opened.`);
+      notice+=` Session expected “${pendingSessionRestore.folders.working.name}”, but “${directoryHandle.name}” was opened.`;
     }else if(pendingSessionRestore?.folders?.labels?.name&&!pendingSessionRestore.folders.labels.sameAsWorking){
-      status(`Working folder reconnected${restoredPosition?" and saved image restored":""}. Now load labels folder “${pendingSessionRestore.folders.labels.name}”.`);
+      notice+=` Now load labels folder “${pendingSessionRestore.folders.labels.name}”.`;
     }
-    if(kinds.size>1){
-      status(`Loaded ${records.length} image references. Mixed BBOX and segmentation .txt files were found; only ${projectMode==="detect"?"BBOX":"segmentation"} lines are used.`);
-    }else{
-      status(`Loaded ${records.length} images · ${projectMode==="detect"?"Detection / BBOX":"Segmentation / Polygon"}. Images decode on demand.`);
-    }
-  }catch(e){
-    hideLoading();
-    status(`Image loading failed: ${e?.message||e}`);
-    throw e;
-  }
+    if(rec()?.labelModeMismatch)notice+=" Current label contains incompatible annotations; saving requires confirmation.";
+    status(notice);
+  }catch(e){hideLoading();status(`Image loading failed: ${e?.message||e}`);throw e}
 }
 
 function parseYoloText(text,r){
@@ -1681,6 +1710,12 @@ function yoloText(r){
 }
 async function saveCurrent(silent=false){
   const r=rec();if(!r)return false;
+  if(r.pendingLabelSource){status("Save blocked: the annotation has not been loaded.");return false}
+  if(r.labelModeMismatch){
+    if(silent||!confirm("This label contains annotations incompatible with the selected task. Saving will remove those lines. Overwrite anyway?")){
+      status("Save blocked: incompatible annotation format. Check the task or explicitly confirm a manual save.");return false;
+    }
+  }
   if(exampleMode){
     r.dirty=false;
     r.lastSavedAnnotations=r.annotations.map(a=>a.slice());
@@ -1698,7 +1733,7 @@ async function saveCurrent(silent=false){
     const fileHandle=await saveDirectoryHandle.getFileHandle(r.stem+".txt",{create:true});
     const writable=await fileHandle.createWritable();
     await writable.write(text);await writable.close();
-    r.dirty=false;
+    r.labelModeMismatch=false;r.dirty=false;
     r.lastSavedAnnotations=r.annotations.map(a=>a.slice());
     r.lastSavedConfidences=r.confidences.slice();
     renderImageList();
@@ -1848,19 +1883,22 @@ async function restoreRepoModelFromSession(modelCfg){
   updateModelButtons();
   return await loadRepoModelOption(option);
 }
-function restoreSessionImagePosition(){
+function sessionImageIndex(dataset=records){
   const cfg=pendingSessionRestore;
-  if(!cfg||!records.length)return false;
+  if(!cfg||!dataset.length)return -1;
   const pos=cfg.position||{};
   let idx=-1;
-  if(pos.relativePath){
-    idx=records.findIndex(r=>(r.relativePath||r.file?.webkitRelativePath||r.name)===pos.relativePath);
-  }
-  if(idx<0&&pos.imageName)idx=records.findIndex(r=>r.name===pos.imageName);
-  if(idx<0&&Number.isInteger(pos.imageIndex)&&pos.imageIndex>=0&&pos.imageIndex<records.length)idx=pos.imageIndex;
+  if(pos.relativePath)idx=dataset.findIndex(r=>(r.relativePath||r.file?.webkitRelativePath||r.name)===pos.relativePath);
+  if(idx<0&&pos.imageName)idx=dataset.findIndex(r=>r.name===pos.imageName);
+  if(idx<0&&Number.isInteger(pos.imageIndex)&&pos.imageIndex>=0&&pos.imageIndex<dataset.length)idx=pos.imageIndex;
+  return idx;
+}
+function restoreSessionImagePosition(){
+  const idx=sessionImageIndex();
   if(idx>=0&&idx!==current){void showRecord(idx,false,{immediateLoad:true});return true}
   return idx>=0;
 }
+
 function describeSessionReconnect(cfg){
   const working=cfg?.folders?.working?.name;
   const labels=cfg?.folders?.labels;
@@ -2527,36 +2565,34 @@ els.reviewResetViewBtn.onclick=resetView;
 
 let navigationSequence=0;
 async function showRecord(idx,doAuto=true,{immediateLoad=false}={}){
-  if(idx<0||idx>=records.length)return;
-  const navId=++navigationSequence;
+  const dataset=records;
+  if(idx<0||idx>=dataset.length)return;
+  const navId=++navigationSequence;prefetchSequence++;
   const previous=rec();
   if(doAuto&&previous?.dirty){
-    if(exampleMode){
-      // Browser-only demo: never discard edits when switching example images.
-      await saveCurrent(true);
-    }else if(els.autoSave.checked){
+    if(exampleMode){if(!await saveCurrent(true))return}
+    else if(els.autoSave.checked){
       const saved=await saveCurrent(true);
       if(!saved){status("Navigation cancelled because the annotation was not saved.");return}
     }else discardUnsavedAnnotations(previous);
   }
-
-  const target=records[idx];
+  if(navId!==navigationSequence||dataset!==records)return;
+  const target=dataset[idx];pinRecord(target);
   try{
-    await ensureRecordDecoded(target,{showOverlay:true,immediate:immediateLoad});
-  }catch(e){
-    status(`Could not load ${target.name}: ${e?.message||e}`);
-    return;
-  }
-  if(navId!==navigationSequence)return;
-
-  cancelDraftPolygon(false);
-  if(current!==idx){const nextPending=firstPendingFinding(idx);reviewSelectedFinding=nextPending>=0?nextPending:0}
-  current=idx;selected=null;selectedVertex=null;multi.clear();undoStack=[];mode="select";
-  els.addBoxBtn.classList.remove("active");
-  resetView();refreshAll();
-  if(Math.abs(viewGamma-1)>1e-6)scheduleGammaRender(target);
-  prefetchNextImage(idx);
+    if(!await ensureRecordDecoded(target,{showOverlay:true,immediate:immediateLoad}))return;
+    if(navId!==navigationSequence||dataset!==records)return;
+    cancelDraftPolygon(false);
+    if(current!==idx){const nextPending=firstPendingFinding(idx);reviewSelectedFinding=nextPending>=0?nextPending:0}
+    current=idx;selected=null;selectedVertex=null;multi.clear();undoStack=[];mode="select";
+    els.addBoxBtn.classList.remove("active");
+    resetView();refreshAll();
+    if(Math.abs(viewGamma-1)>1e-6)scheduleGammaRender(target);
+    if(target.labelModeMismatch)status(`Warning: ${target.name} contains annotations incompatible with the current task. Automatic saving is blocked.`);
+    prefetchNextImage(idx);
+  }catch(e){if(navId===navigationSequence)status(`Could not load ${target.name}: ${e?.message||e}`)}
+  finally{unpinRecord(target)}
 }
+
 function next(){
   if(reviewActive){const i=reviewNextIndex(current,1);if(i>=0)showRecord(i)}
   else if(current+1<records.length)showRecord(current+1);
@@ -2568,25 +2604,40 @@ function prev(){
 els.nextBtn.onclick=next;els.prevBtn.onclick=prev;
 els.jumpInput.onchange=()=>{const i=+els.jumpInput.value;if(i>=0&&i<records.length)showRecord(i)};
 function renderImageList(){
-  els.imageList.innerHTML="";
   if(reviewActive)updateReviewVisible();
-  const indices=reviewActive?reviewVisibleIndices:records.map((_,i)=>i);
-  for(const i of indices){
-    const r=records[i];
-    const d=document.createElement("div");d.className="item"+(i===current?" selected":"");
-    const num=document.createElement("span");num.className="badge";num.textContent=String(i);
-    const label=document.createElement("span");label.className="ellipsis";
-    label.textContent=r.name+(r.dirty?" *":"");
-    d.append(num,label);
-    if(reviewActive){
-      const n=document.createElement("span");n.className="badge";
-      n.textContent=String((reviewByIndex.get(i)||[]).length);
-      n.title="Audit findings";d.append(n);
+  const indices=reviewActive?reviewVisibleIndices:null;
+  const rebuild=imageListDataset!==records||imageListReview!==reviewActive||
+    (reviewActive&&(indices.length!==imageListIndices.length||indices.some((v,i)=>v!==imageListIndices[i])));
+  if(rebuild){
+    imageListDataset=records;imageListReview=reviewActive;imageListIndices=indices?[...indices]:[];
+    imageListRows=new Map();
+    const fragment=document.createDocumentFragment();
+    const rows=indices||records.keys();
+    for(const i of rows){
+      const r=records[i];
+      const d=document.createElement("div");d.className="item"+(i===current?" selected":"");
+      const num=document.createElement("span");num.className="badge";num.textContent=String(i);
+      const label=document.createElement("span");label.className="ellipsis";label.textContent=r.name+(r.dirty?" *":"");
+      d.append(num,label);
+      let findings=null;
+      if(reviewActive){findings=document.createElement("span");findings.className="badge";findings.title="Audit findings";d.append(findings)}
+      d.onclick=()=>showRecord(i);fragment.appendChild(d);
+      imageListRows.set(i,{d,label,findings});
     }
-    d.onclick=()=>showRecord(i);els.imageList.appendChild(d);
+    els.imageList.replaceChildren(fragment);
   }
-  updateReviewUI();
+  // Retain row nodes and scroll position across navigation and editing.
+  for(const i of new Set([imageListSelected,current])){
+    const row=imageListRows.get(i),r=records[i];if(!row||!r)continue;
+    row.d.classList.toggle("selected",i===current);
+    const name=r.name+(r.dirty?" *":"");if(row.label.textContent!==name)row.label.textContent=name;
+  }
+  if(reviewActive)for(const [i,row] of imageListRows){
+    const n=String((reviewByIndex.get(i)||[]).length);if(row.findings.textContent!==n)row.findings.textContent=n;
+  }
+  imageListSelected=current;updateReviewUI();
 }
+
 function refreshProgress(){
   if(reviewActive){
     updateReviewVisible();
@@ -4127,6 +4178,8 @@ async function inferResults(conf=+els.conf.value,iou=+els.iou.value){
   const r=rec();
   if(!r)throw new Error("No image loaded.");
   if(!currentModelFile)throw new Error("No .tflite model selected.");
+  pinRecord(r);
+  try{
 
   if(modelLoadState!=="ready"||!currentModel){
     const model=await loadCurrentModel();
@@ -4155,6 +4208,7 @@ async function inferResults(conf=+els.conf.value,iou=+els.iou.value){
   els.modelStatus.textContent=
     `${currentModelFile.name} · LiteRT.js · ${model.device||"unknown"} · task: ${task} · ${boxes.length} object(s)`;
   return results;
+  }finally{unpinRecord(r)}
 }
 
 function detectionEntriesFromResults(results){
@@ -4294,6 +4348,7 @@ async function runYolo(append=false){
     }
     hideLoading();
 
+    if(rec()!==r){status("Inference result ignored because the active image changed.");return}
     // Keep every model-predicted class ID. Do not require dataset class names to match.
     // The canvas already displays a fallback "Class N" label for unknown IDs.
     console.info("YOLO predicted class IDs:",
@@ -4327,6 +4382,7 @@ async function singleClickPrediction(x,y){
         .filter(e=>pointInPolygonAnn(x,y,e.ann));
     }
     hideLoading();
+    if(rec()!==r){status("Inference result ignored because the active image changed.");return}
     candidates.sort((a,b)=>b.score-a.score);
     if(!candidates.length){status(`No predicted ${objectWord()} contains that point.`);return}
     pushUndo();const e=candidates[0];
