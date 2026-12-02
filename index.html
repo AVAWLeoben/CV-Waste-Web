@@ -335,7 +335,7 @@ dialog textarea{width:100%;min-height:120px;padding:8px}
 <body>
 <div class="app">
   <div class="topbar">
-    <div class="brand">CV Waste Web · LiteRT <span class="badge">Build 2026-12-01 · Lazy loading</span></div>
+    <div class="brand">CV Waste Web · LiteRT <span class="badge">Build 2026-12-02 · Lazy ZIP projects</span></div>
     <label class="small" for="taskMode">Task</label>
     <select id="taskMode" title="Annotation format for the current dataset">
       <option value="detect">Detection · BBOX</option>
@@ -1042,7 +1042,7 @@ function setProjectMode(next,{force=false,silent=false}={}){
     if(!ok){els.taskMode.value=reviewTaskSelected?"review":projectMode;return false}
     for(const r of records){
       r.annotations=[];r.confidences=[];r.dirty=false;
-      r.lastSavedAnnotations=[];r.lastSavedConfidences=[];r.pendingLabelSource=null;r.labelModeMismatch=false;
+      r.lastSavedAnnotations=[];r.lastSavedConfidences=[];r.savedLabelText="";r.pendingLabelSource=null;r.labelModeMismatch=false;
     }
   }
 
@@ -1361,6 +1361,7 @@ function annotationKindsFromText(text){
   return kinds;
 }
 function attachLabel(r,text){
+  r.savedLabelText=text;
   parseYoloText(text,r);
   r.labelModeMismatch=[...annotationKindsFromText(text)].some(k=>k!==projectMode);
   r.lastSavedAnnotations=r.annotations.map(a=>a.slice());
@@ -1411,7 +1412,7 @@ async function applyLabelsFiles(files,sourceName="separate folder"){
   for(const r of dataset){
     const source=txtMap.get(labelKey(r.name))||null;
     r.annotations=[];r.confidences=[];r.dirty=false;r.labelModeMismatch=false;
-    r.lastSavedAnnotations=[];r.lastSavedConfidences=[];
+    r.lastSavedAnnotations=[];r.lastSavedConfidences=[];r.savedLabelText="";
     r.pendingLabelSource=source;
     if(r===active&&activeText!==null){attachLabel(r,activeText);r.pendingLabelSource=null}
   }
@@ -1621,7 +1622,7 @@ function prefetchNextImage(idx){
   if("requestIdleCallback" in window)requestIdleCallback(run,{timeout:1200});
   else setTimeout(run,250);
 }
-async function loadFiles(files,fromDirectory=false){
+async function loadFiles(files,fromDirectory=false,projectSession=null){
   if(!files.length){hideLoading();return}
   const imageFiles=files.filter(f=>IMAGE_FILE_EXTENSIONS.has(ext(f.name))).sort((a,b)=>natural(a.name,b.name));
   if(!imageFiles.length){hideLoading();status("No PNG, JPG, JPEG, BMP, TIF or TIFF images found.");return}
@@ -1634,9 +1635,9 @@ async function loadFiles(files,fromDirectory=false){
       pendingLabelSource:txtMap.get(labelKey(file.name))||null,labelModeMismatch:false,cachePins:0,retired:false,
       annotations:[],confidences:[],dirty:false,lastSavedAnnotations:[],lastSavedConfidences:[]
     }));
-    const initialIndex=sessionImageIndex(newRecords);
+    const initialIndex=projectSession ? Math.max(0, newRecords.findIndex(r=>r.name===projectSession.position?.imageName) >= 0 ? newRecords.findIndex(r=>r.name===projectSession.position?.imageName) : Math.min(newRecords.length-1,Math.trunc(Number(projectSession.position?.imageIndex)||0))) : sessionImageIndex(newRecords);
     const target=newRecords[initialIndex>=0?initialIndex:0];
-    const {texts,kinds}=await sampleLabelModes(newRecords.map(r=>r.pendingLabelSource),target.pendingLabelSource);
+    const {texts,kinds}=projectSession?{texts:new Map(),kinds:new Set()}:await sampleLabelModes(newRecords.map(r=>r.pendingLabelSource),target.pendingLabelSource);
     const names=await readClassNames(files);
     // Resolve only the first image and its label before committing the dataset.
     // A failed read leaves the previous task, classes and dataset unchanged.
@@ -1646,11 +1647,13 @@ async function loadFiles(files,fromDirectory=false){
     try{
       const initialText=initialLabelSource?(texts.has(initialLabelSource)?texts.get(initialLabelSource):await readLabelSource(initialLabelSource)):null;
       await ensureRecordDecoded(target,{showOverlay:false});
-      if(kinds.size===1)setProjectMode([...kinds][0],{force:true,silent:true});
-      applyClassNames(names);
+      if(projectSession)applySessionSettings(projectSession);
+      else if(kinds.size===1)setProjectMode([...kinds][0],{force:true,silent:true});
+      if(!projectSession)applyClassNames(names);
       if(initialText!==null)attachLabel(target,initialText);
       navigationSequence++;prefetchSequence++;
       const old=records;records=newRecords;current=-1;retireDataset(old);
+      archiveFiles=null;archiveRecordSet=null;
       resetReview();selected=null;selectedVertex=null;multi.clear();undoStack=[];
       hideLoading();
       await showRecord(initialIndex>=0?initialIndex:0,false,{immediateLoad:true});
@@ -1735,7 +1738,7 @@ async function saveCurrent(silent=false){
     const fileHandle=await saveDirectoryHandle.getFileHandle(r.stem+".txt",{create:true});
     const writable=await fileHandle.createWritable();
     await writable.write(text);await writable.close();
-    r.labelModeMismatch=false;r.dirty=false;
+    r.labelModeMismatch=false;r.dirty=false;r.savedLabelText=text;
     r.lastSavedAnnotations=r.annotations.map(a=>a.slice());
     r.lastSavedConfidences=r.confidences.slice();
     renderImageList();
@@ -4403,7 +4406,18 @@ let projectAbort=null, archiveFiles=null, archiveRecordSet=null;
 const projectZip=()=>import('https://cdn.jsdelivr.net/npm/@zip.js/zip.js@2.8.15/+esm');
 const textBlob=s=>new Blob([s],{type:'text/plain'});
 function safeProjectPath(p){if(typeof p!=='string'||p.includes('\\')||p.includes('\0')||p.split('/').some(s=>!s||s==='.'||s==='..'||s.includes(':')))throw Error('Unsafe archive path: '+p);return p}
-async function collectProjectFolder(dir,prefix,map,signal){for await(const [name,h] of dir.entries()){signal.throwIfAborted();const p=safeProjectPath(prefix+'/'+name);if(h.kind==='directory')await collectProjectFolder(h,p,map,signal);else if(h.kind==='file')map.set(p,await h.getFile())}}
+// ZIP descriptors expose the same getFile interface as local handles. No entry
+// is extracted until the consumer explicitly asks for it.
+function archiveSource(entry,z,name){return {name,size:entry.uncompressedSize,handle:{async getFile(){const blob=await entry.getData(new z.BlobWriter(),{checkSignature:true});return new File([blob],name)}}}}
+async function projectSourceSize(source){if(Number.isFinite(source.size))return source.size;return (await openFileSource(source)).size}
+function snapshotLabelSource(r,includeEdits){
+  if(r.pendingLabelSource)return r.pendingLabelSource;
+  if(!r.dirty||!includeEdits){if(typeof r.savedLabelText==='string')return textBlob(r.savedLabelText);return textBlob(r.width&&r.height?yoloText({...r,annotations:r.lastSavedAnnotations||[]}):'')}
+  if(r.labelModeMismatch)throw Error('Resolve incompatible label format before saving edited annotations: '+r.name);
+  if(!r.width||!r.height)throw Error('Missing dimensions for edited annotation: '+r.name);
+  return textBlob(yoloText(r));
+}
+async function collectProjectFolder(dir,prefix,map,signal){for await(const [name,h] of dir.entries()){signal.throwIfAborted();const p=safeProjectPath(prefix+'/'+name);if(h.kind==='directory')await collectProjectFolder(h,p,map,signal);else if(h.kind==='file')map.set(p,{name,handle:h})}}
 function projectProgress(t){$('projectProgress').textContent=t;status(t)}
 function projectBusy(b){$('projectGo').disabled=b;$('projectCancel').textContent=b?'Cancel operation':'Cancel';for(const el of projectDialog.querySelectorAll('input,select'))el.disabled=b;}
 $('projectCancel').onclick=()=>{if(projectAbort)projectAbort.abort();else projectDialog.close()};
@@ -4418,25 +4432,25 @@ $('projectGo').onclick=async()=>{
   let destination=null;if(window.showSaveFilePicker){destination=await showSaveFilePicker({suggestedName:name,types:[{description:'ZIP project archive',accept:{'application/zip':['.zip']}}]})}
   projectProgress('Scanning project files…');const files=new Map();const cfg=sessionSnapshot();const manifest={format:'CV Waste Web Project',version:1,scope:mode,session:cfg,records:[],view:{zoom,offsetX,offsetY},review:null};
   if(mode==='complete'){
-   if(archiveFiles&&archiveRecordSet===records){for(const [p,b] of archiveFiles)if(p.startsWith('working_folder/')||(includeFolders&&(p.startsWith('labels/')||p.startsWith('annotation_output/'))))files.set(p,b);}
-   else if(directoryHandle)await collectProjectFolder(directoryHandle,'working_folder',files,signal);
+   if(directoryHandle)await collectProjectFolder(directoryHandle,'working_folder',files,signal);
+   if(archiveFiles&&archiveRecordSet===records){for(const [p,b] of archiveFiles)if((!directoryHandle&&p.startsWith('working_folder/'))||(includeFolders&&(p.startsWith('labels/')||p.startsWith('annotation_output/'))))files.set(p,b);}
    if(!directoryHandle&&archiveRecordSet!==records)throw Error('Complete folder backup requires a working folder. Choose dataset only.');
   }
   if(includeFolders){if(labelsDirectoryHandle&&labelsDirectoryHandle!==directoryHandle)await collectProjectFolder(labelsDirectoryHandle,'labels',files,signal);if(saveDirectoryHandle&&saveDirectoryHandle!==directoryHandle&&saveDirectoryHandle!==labelsDirectoryHandle&&!saveDirectoryHandle.projectMemory)await collectProjectFolder(saveDirectoryHandle,'annotation_output',files,signal)}
+  if(includeFolders&&archiveFiles&&archiveRecordSet===records)for(const [p,b] of archiveFiles)if(p.startsWith('labels/')||p.startsWith('annotation_output/'))if(!files.has(p))files.set(p,b);
   if(mode!=='complete')for(const p of [...files.keys()])if(!/\.(txt|json|csv|yaml|yml)$/i.test(p))files.delete(p);
   const stems=new Set();for(const r of records){signal.throwIfAborted();const key=r.stem.toLowerCase();if(stems.has(key))throw Error('Duplicate image stems cannot share YOLO labels: '+r.stem);stems.add(key);
    const imagePath=safeProjectPath('working_folder/'+r.name),labelPath=safeProjectPath('snapshot_labels/'+r.stem+'.txt');
    if(mode!=='labels')files.set(imagePath,r.file);
-   let text;if(r.pendingLabelText!==null)text=r.pendingLabelText;else if(!r.bitmap)text='';else if(!includeEdits&&r.dirty)text=yoloText({...r,annotations:r.lastSavedAnnotations||[]});else text=yoloText(r);
-   files.set(labelPath,textBlob(text));manifest.records.push({name:r.name,imagePath,labelPath,size:r.file.size});
+   files.set(labelPath,snapshotLabelSource(r,includeEdits));manifest.records.push({name:r.name,imagePath,labelPath,size:await projectSourceSize(r.file)});
   }
   files.set('class_names.txt',textBlob(classNames.join('\n')+'\n'));files.set('snapshot_labels/class_names.txt',textBlob(classNames.join('\n')+'\n'));
   if(includeModel&&currentModelSource==='local'&&(currentModelFile||localModelFile)){const f=currentModelFile||localModelFile;manifest.modelPath=safeProjectPath('models/'+f.name);files.set(manifest.modelPath,f)}
   if(includeReview)manifest.review={task:reviewTaskSelected,active:reviewActive,rows:reviewRows,statuses:[...reviewStatuses],decisions:[...reviewDecisions],name:reviewCsvName,filter:els.reviewFilter.value,finding:reviewSelectedFinding};
   files.set('project.json',textBlob(JSON.stringify(manifest,null,2)));
-  const total=[...files.values()].reduce((s,b)=>s+b.size,0);if(!destination&&total>512*1024*1024)throw Error('Browser download fallback limited to 512 MiB. Use Chromium direct ZIP saving.');
+  let total=0;for(const source of files.values()){signal.throwIfAborted();total+=await projectSourceSize(source)}if(!destination&&total>512*1024*1024)throw Error('Browser download fallback limited to 512 MiB. Use Chromium direct ZIP saving.');
   const z=await projectZip();signal.throwIfAborted();if(destination)writable=await destination.createWritable();const writer=new z.ZipWriter(writable||new z.BlobWriter('application/zip'),{zip64:total>=0xffffffff||files.size>=65535});
-  let done=0,i=0;for(const [p,b] of files){signal.throwIfAborted();await writer.add(p,new z.BlobReader(b),{level:/\.(txt|json|csv|yaml|yml)$/i.test(p)?6:0,signal,onprogress:n=>projectProgress(`Archiving ${i+1}/${files.size} · ${((done+n)/1048576).toFixed(1)} / ${(total/1048576).toFixed(1)} MiB`)});done+=b.size;i++;}
+  let done=0,i=0;for(const [p,source] of files){signal.throwIfAborted();const b=await openFileSource(source);signal.throwIfAborted();await writer.add(p,new z.BlobReader(b),{level:/\.(txt|json|csv|yaml|yml)$/i.test(p)?6:0,signal,onprogress:n=>projectProgress(`Archiving ${i+1}/${files.size} · ${((done+n)/1048576).toFixed(1)} / ${(total/1048576).toFixed(1)} MiB`)});done+=b.size;i++;}
   signal.throwIfAborted();const result=await writer.close();writable=null;if(!destination)downloadBlob(result,name);projectDialog.close();status(`Project saved: ${name} · ${files.size} files. Original folder unchanged.`);
  }catch(e){if(writable)try{await writable.abort()}catch{}projectProgress(signal.aborted||e.name==='AbortError'?'Project save cancelled.':`Project save failed: ${e.message||e}`)}finally{projectAbort=null;projectBusy(false)}
 };
@@ -4445,21 +4459,26 @@ function projectMemoryHandle(map){return {name:'Project RAM · save ZIP to persi
 $('openProjectBtn').onclick=()=>{$('projectFile').value='';$('projectFile').click()};
 $('projectFile').onchange=async()=>{
  const file=$('projectFile').files[0];if(!file)return;if(records.some(r=>r.dirty)&&!confirm('Open project and replace current workspace? Unsaved edits may be lost.'))return;
- let reader;try{
+ let reader,keepReader=false;try{
   showLoading('Opening project…',file.name);const z=await projectZip();reader=new z.ZipReader(new z.BlobReader(file));const entries=await reader.getEntries();const index=new Map();for(const e of entries){if(e.directory)continue;const p=safeProjectPath(e.filename);if(index.has(p))throw Error('Duplicate archive entry: '+p);index.set(p,e)}
   async function get(p){const e=index.get(p);if(!e)throw Error('Missing archive entry: '+p);return e.getData(new z.BlobWriter(),{checkSignature:true})}
   const m=JSON.parse(await (await get('project.json')).text());if(m.format!=='CV Waste Web Project'||m.version!==1||!validSessionObject(m.session)||!Array.isArray(m.records)||!m.records.length)throw Error('Unsupported project manifest.');
-  const total=[...index.values()].reduce((s,e)=>s+e.uncompressedSize,0);if(total>1024*1024*1024)throw Error('Direct browser restore limited to 1 GiB uncompressed. Extract the ZIP externally for larger datasets.');
-  const map=new Map();let count=0;for(const p of index.keys()){map.set(p,await get(p));if(++count%10===0)status(`Reading archive ${count}/${index.size}`)}
+  // Keep the Blob-backed reader alive through entry descriptors. Only the
+  // manifest and the initial displayed image/label are extracted at startup.
+  const map=new Map();for(const [p,e] of index)map.set(p,archiveSource(e,z,p.split('/').pop()));
   let source=null;if(m.scope==='labels'){hideLoading();alert('This project does not contain images. Select the original working folder to reconnect them.');if(!window.showDirectoryPicker)throw Error('Folder picker unavailable.');source=await showDirectoryPicker({mode:'read'});}
-  const input=[],seen=new Set();for(const r of m.records){safeProjectPath(r.imagePath);safeProjectPath(r.labelPath);if(typeof r.name!=='string'||r.name.includes('/')||r.name.includes('\\')||seen.has(r.name.toLowerCase()))throw Error('Invalid or duplicate image name.');seen.add(r.name.toLowerCase());const b=source?await (await source.getFileHandle(r.name)).getFile():map.get(r.imagePath);if(!b||!IMAGE_FILE_EXTENSIONS.has(ext(r.name))||(source&&b.size!==r.size))throw Error('Missing or mismatched image: '+r.name);input.push(new File([b],r.name));const lab=map.get(r.labelPath);if(!lab)throw Error('Missing labels for '+r.name);input.push(new File([lab],stem(r.name)+'.txt'));}
-  setExampleMode(false);pendingSessionRestore=null;directoryHandle=null;labelsDirectoryHandle=null;setLabelsSourceLabel('Project snapshot');setSaveDirectory(projectMemoryHandle(map));applySessionSettings(m.session);await loadFiles(input);archiveFiles=map;archiveRecordSet=records;applySessionSettings(m.session);
+  const input=[],seen=new Set();for(const r of m.records){safeProjectPath(r.imagePath);safeProjectPath(r.labelPath);if(typeof r.name!=='string'||r.name.includes('/')||r.name.includes('\\')||seen.has(r.name.toLowerCase()))throw Error('Invalid or duplicate image name.');seen.add(r.name.toLowerCase());
+    const b=source?{name:r.name,handle:await source.getFileHandle(r.name)}:map.get(r.imagePath);
+    if(!b||!IMAGE_FILE_EXTENSIONS.has(ext(r.name))||(source&&await projectSourceSize(b)!==r.size))throw Error('Missing or mismatched image: '+r.name);
+    input.push({...b,name:r.name});const lab=map.get(r.labelPath);if(!lab)throw Error('Missing labels for '+r.name);input.push({...lab,name:stem(r.name)+'.txt'});
+  }
+  await loadFiles(input,false,m.session);keepReader=true;setExampleMode(false);pendingSessionRestore=null;directoryHandle=source;labelsDirectoryHandle=null;setLabelsSourceLabel('Project snapshot');setSaveDirectory(projectMemoryHandle(map));archiveFiles=map;archiveRecordSet=records;applySessionSettings(m.session);
   if(m.review){reviewRows=Array.isArray(m.review.rows)?m.review.rows:[];reviewCsvName=m.review.name||'suspicious_annotations.csv';reviewStatuses=new Map(m.review.statuses||[]);reviewDecisions=new Map(m.review.decisions||[]);reviewTaskSelected=!!m.review.task;reviewActive=!!m.review.active;buildReviewIndex();els.taskMode.value=reviewTaskSelected?'review':projectMode;els.reviewFilter.value=m.review.filter||'pending';updateTaskUI();updateReviewUI()}
-  const pos=m.session.position||{};let idx=records.findIndex(r=>r.name===pos.imageName);if(idx<0)idx=clamp(Number(pos.imageIndex)||0,0,records.length-1);await showRecord(idx,false);if(m.view&&[m.view.zoom,m.view.offsetX,m.view.offsetY].every(Number.isFinite)){zoom=clamp(m.view.zoom,.01,100);offsetX=m.view.offsetX;offsetY=m.view.offsetY;requestDraw()}
+  const pos=m.session.position||{};let idx=records.findIndex(r=>r.name===pos.imageName);if(idx<0)idx=clamp(Number(pos.imageIndex)||0,0,records.length-1);if(current!==idx)await showRecord(idx,false);if(m.view&&[m.view.zoom,m.view.offsetX,m.view.offsetY].every(Number.isFinite)){zoom=clamp(m.view.zoom,.01,100);offsetX=m.view.offsetX;offsetY=m.view.offsetY;requestDraw()}
   if(m.review){reviewSelectedFinding=Number(m.review.finding)||0;updateReviewUI();renderImageList();refreshProgress()}
-  currentModel=null;currentModelFile=null;localModelFile=null;currentModelSource=null;modelClassNames=[];setModelState('idle','Project restored; select or load a model.');if(m.modelPath&&map.has(m.modelPath)){const modelFile=new File([map.get(m.modelPath)],m.modelPath.split('/').pop());localModelFile=modelFile;currentModelFile=modelFile;currentModelSource='local';currentModelDisplayName=modelFile.name;els.modelFileName.textContent=modelFile.name+' · ready to load'}
+  currentModel=null;currentModelFile=null;localModelFile=null;currentModelSource=null;modelClassNames=[];setModelState('idle','Project restored; select or load a model.');if(m.modelPath&&map.has(m.modelPath)){const modelFile=await openFileSource(map.get(m.modelPath));localModelFile=modelFile;currentModelFile=modelFile;currentModelSource='local';currentModelDisplayName=modelFile.name;els.modelFileName.textContent=modelFile.name+' · ready to load'}
   status(`Project opened · ${records.length} images. Save Project to persist RAM changes.`);
- }catch(e){status(`Project open failed: ${e.message||e}`)}finally{if(reader)await reader.close().catch(()=>{});hideLoading()}
+ }catch(e){status(`Project open failed: ${e.message||e}`)}finally{if(reader&&!keepReader)await reader.close().catch(()=>{});hideLoading()}
 };
 
 /* initial */
