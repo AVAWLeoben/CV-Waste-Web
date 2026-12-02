@@ -335,7 +335,7 @@ dialog textarea{width:100%;min-height:120px;padding:8px}
 <body>
 <div class="app">
   <div class="topbar">
-    <div class="brand">CV Waste Web · LiteRT <span class="badge">Build 2026-12-02 · Lazy ZIP projects</span></div>
+    <div class="brand">CV Waste Web · LiteRT <span class="badge">Build 2026-12-02 · Lazy ZIP I/O fix</span></div>
     <label class="small" for="taskMode">Task</label>
     <select id="taskMode" title="Annotation format for the current dataset">
       <option value="detect">Detection · BBOX</option>
@@ -4403,7 +4403,33 @@ async function singleClickPrediction(x,y){
 // Portable project snapshots. Disk annotations are never changed by archive creation.
 const projectDialog=$('projectDialog');
 let projectAbort=null, archiveFiles=null, archiveRecordSet=null;
-const projectZip=()=>import('https://cdn.jsdelivr.net/npm/@zip.js/zip.js@2.8.15/+esm');
+// Use the published browser-native module, not a CDN-transpiled bundle.
+let projectZipPromise=null;
+function projectZip(){
+  if(!projectZipPromise)projectZipPromise=import('https://cdn.jsdelivr.net/npm/@zip.js/zip.js@2.8.15/index-native.min.js').then(z=>{
+    z.configure({useWebWorkers:false,useCompressionStream:true,chunkSize:65536});return z;
+  }).catch(e=>{projectZipPromise=null;throw e});
+  return projectZipPromise;
+}
+// Explicit browser Blob adapter: read only the byte range requested by ZIP.
+// FileReader avoids relying on the bundled library's Blob.arrayBuffer path.
+function projectBlobReader(z,blob,path){
+  if(!(blob instanceof Blob))throw Error('Expected a browser File or Blob for '+path);
+  return new (class extends z.Reader{
+    constructor(){super(blob);this.size=blob.size}
+    async init(){await super.init();this.size=blob.size}
+    async readUint8Array(offset,length){
+      const part=Blob.prototype.slice.call(blob,offset,offset+length);
+      if(!part.size)return new Uint8Array(0);
+      return new Promise((resolve,reject)=>{
+        const reader=new FileReader();reader.onload=()=>resolve(new Uint8Array(reader.result));
+        reader.onerror=()=>reject(reader.error||Error('Cannot read '+path));
+        reader.onabort=()=>reject(new DOMException('Read cancelled','AbortError'));
+        reader.readAsArrayBuffer(part);
+      });
+    }
+  })();
+}
 const textBlob=s=>new Blob([s],{type:'text/plain'});
 function safeProjectPath(p){if(typeof p!=='string'||p.includes('\\')||p.includes('\0')||p.split('/').some(s=>!s||s==='.'||s==='..'||s.includes(':')))throw Error('Unsafe archive path: '+p);return p}
 // ZIP descriptors expose the same getFile interface as local handles. No entry
@@ -4426,11 +4452,11 @@ $('saveProjectBtn').onclick=()=>{if(!records.length||exampleMode){status('Open a
 $('projectGo').onclick=async()=>{
  if(projectAbort)return;const mode=$('projectScope').value,includeEdits=$('projectEdits').checked,includeFolders=$('projectFolders').checked,includeModel=$('projectModel').checked,includeReview=$('projectReview').checked;
  const name=($('projectName').value.trim().replace(/[\\/:*?"<>|]/g,'_')||'CV_Project').replace(/\.zip$/i,'')+'.zip';
- const controller=new AbortController();projectAbort=controller;const signal=controller.signal;projectBusy(true);let writable=null;
+ const controller=new AbortController();projectAbort=controller;const signal=controller.signal;projectBusy(true);let writable=null,projectStage='choosing destination';
  try{
   // Ask for destination while the click still grants browser user activation.
   let destination=null;if(window.showSaveFilePicker){destination=await showSaveFilePicker({suggestedName:name,types:[{description:'ZIP project archive',accept:{'application/zip':['.zip']}}]})}
-  projectProgress('Scanning project files…');const files=new Map();const cfg=sessionSnapshot();const manifest={format:'CV Waste Web Project',version:1,scope:mode,session:cfg,records:[],view:{zoom,offsetX,offsetY},review:null};
+  projectStage='scanning project files';projectProgress('Scanning project files…');const files=new Map();const cfg=sessionSnapshot();const manifest={format:'CV Waste Web Project',version:1,scope:mode,session:cfg,records:[],view:{zoom,offsetX,offsetY},review:null};
   if(mode==='complete'){
    if(directoryHandle)await collectProjectFolder(directoryHandle,'working_folder',files,signal);
    if(archiveFiles&&archiveRecordSet===records){for(const [p,b] of archiveFiles)if((!directoryHandle&&p.startsWith('working_folder/'))||(includeFolders&&(p.startsWith('labels/')||p.startsWith('annotation_output/'))))files.set(p,b);}
@@ -4448,11 +4474,11 @@ $('projectGo').onclick=async()=>{
   if(includeModel&&currentModelSource==='local'&&(currentModelFile||localModelFile)){const f=currentModelFile||localModelFile;manifest.modelPath=safeProjectPath('models/'+f.name);files.set(manifest.modelPath,f)}
   if(includeReview)manifest.review={task:reviewTaskSelected,active:reviewActive,rows:reviewRows,statuses:[...reviewStatuses],decisions:[...reviewDecisions],name:reviewCsvName,filter:els.reviewFilter.value,finding:reviewSelectedFinding};
   files.set('project.json',textBlob(JSON.stringify(manifest,null,2)));
-  let total=0;for(const source of files.values()){signal.throwIfAborted();total+=await projectSourceSize(source)}if(!destination&&total>512*1024*1024)throw Error('Browser download fallback limited to 512 MiB. Use Chromium direct ZIP saving.');
-  const z=await projectZip();signal.throwIfAborted();if(destination)writable=await destination.createWritable();const writer=new z.ZipWriter(writable||new z.BlobWriter('application/zip'),{zip64:total>=0xffffffff||files.size>=65535});
-  let done=0,i=0;for(const [p,source] of files){signal.throwIfAborted();const b=await openFileSource(source);signal.throwIfAborted();await writer.add(p,new z.BlobReader(b),{level:/\.(txt|json|csv|yaml|yml)$/i.test(p)?6:0,signal,onprogress:n=>projectProgress(`Archiving ${i+1}/${files.size} · ${((done+n)/1048576).toFixed(1)} / ${(total/1048576).toFixed(1)} MiB`)});done+=b.size;i++;}
-  signal.throwIfAborted();const result=await writer.close();writable=null;if(!destination)downloadBlob(result,name);projectDialog.close();status(`Project saved: ${name} · ${files.size} files. Original folder unchanged.`);
- }catch(e){if(writable)try{await writable.abort()}catch{}projectProgress(signal.aborted||e.name==='AbortError'?'Project save cancelled.':`Project save failed: ${e.message||e}`)}finally{projectAbort=null;projectBusy(false)}
+  let total=0;for(const [p,source] of files){projectStage='checking '+p;signal.throwIfAborted();total+=await projectSourceSize(source)}if(!destination&&total>512*1024*1024)throw Error('Browser download fallback limited to 512 MiB. Use Chromium direct ZIP saving.');
+  projectStage='initializing ZIP engine';const z=await projectZip();signal.throwIfAborted();if(destination)writable=await destination.createWritable();const writer=new z.ZipWriter(writable||new z.BlobWriter('application/zip'),{zip64:total>=0xffffffff||files.size>=65535});
+  let done=0,i=0;for(const [p,source] of files){signal.throwIfAborted();projectStage='reading '+p;const b=await openFileSource(source);signal.throwIfAborted();const input=projectBlobReader(z,b,p);projectStage='archiving '+p;await writer.add(p,input,{level:/\.(txt|json|csv|yaml|yml)$/i.test(p)?6:0,signal,onprogress:n=>projectProgress(`Archiving ${i+1}/${files.size} · ${((done+n)/1048576).toFixed(1)} / ${(total/1048576).toFixed(1)} MiB`)});done+=b.size;i++;}
+  signal.throwIfAborted();projectStage='finalizing ZIP';const result=await writer.close();writable=null;if(!destination)downloadBlob(result,name);projectDialog.close();status(`Project saved: ${name} · ${files.size} files. Original folder unchanged.`);
+ }catch(e){console.error('Project save failed at '+projectStage,e);if(writable)try{await writable.abort()}catch{}projectProgress(signal.aborted||e.name==='AbortError'?'Project save cancelled.':`Project save failed (${projectStage}): ${e.message||e}`)}finally{projectAbort=null;projectBusy(false)}
 };
 // A RAM annotation output handle uses the same write interface as a local folder.
 function projectMemoryHandle(map){return {name:'Project RAM · save ZIP to persist',projectMemory:true,async getFileHandle(name){return {async createWritable(){let data;return {async write(v){data=v},async close(){map.set(safeProjectPath('snapshot_labels/'+name),textBlob(data))}}}}}}}
@@ -4460,7 +4486,7 @@ $('openProjectBtn').onclick=()=>{$('projectFile').value='';$('projectFile').clic
 $('projectFile').onchange=async()=>{
  const file=$('projectFile').files[0];if(!file)return;if(records.some(r=>r.dirty)&&!confirm('Open project and replace current workspace? Unsaved edits may be lost.'))return;
  let reader,keepReader=false;try{
-  showLoading('Opening project…',file.name);const z=await projectZip();reader=new z.ZipReader(new z.BlobReader(file));const entries=await reader.getEntries();const index=new Map();for(const e of entries){if(e.directory)continue;const p=safeProjectPath(e.filename);if(index.has(p))throw Error('Duplicate archive entry: '+p);index.set(p,e)}
+  showLoading('Opening project…',file.name);const z=await projectZip();reader=new z.ZipReader(projectBlobReader(z,file,file.name));const entries=await reader.getEntries();const index=new Map();for(const e of entries){if(e.directory)continue;const p=safeProjectPath(e.filename);if(index.has(p))throw Error('Duplicate archive entry: '+p);index.set(p,e)}
   async function get(p){const e=index.get(p);if(!e)throw Error('Missing archive entry: '+p);return e.getData(new z.BlobWriter(),{checkSignature:true})}
   const m=JSON.parse(await (await get('project.json')).text());if(m.format!=='CV Waste Web Project'||m.version!==1||!validSessionObject(m.session)||!Array.isArray(m.records)||!m.records.length)throw Error('Unsupported project manifest.');
   // Keep the Blob-backed reader alive through entry descriptors. Only the
