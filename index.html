@@ -3680,7 +3680,7 @@ els.canvas.onpointermove=ev=>{
       for(const i of multi)movePolygonInPlace(r.annotations[i],dx,dy,r);
     }
   }
-  drag.last=ip;markDirty();requestDraw();renderBoxList();
+  drag.last=ip;r.dirty=true;requestDraw();
 };
 els.canvas.onpointerleave=()=>{
   magnifierCursor=null;
