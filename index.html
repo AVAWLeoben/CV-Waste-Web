@@ -68,6 +68,8 @@ input[type=range]{width:100%}
  background:rgba(2,6,23,.38);backdrop-filter:blur(1px);pointer-events:none
 }
 .loading.show{display:flex}
+.inference-ring{position:fixed;z-index:40;width:23px;height:23px;pointer-events:none;border:3px solid rgba(14,32,23,.82);border-top-color:#a6f36a;border-right-color:#a6f36a;border-bottom-color:#55bf42;border-radius:50%;box-shadow:0 0 0 1px rgba(0,0,0,.7),inset 0 0 0 1px rgba(0,0,0,.45);animation:spin .85s linear infinite}
+.inference-ring[hidden]{display:none}
 .loadCard{background:rgba(12,18,29,.9);border:1px solid #4b5563;border-radius:13px;padding:17px 22px;text-align:center;min-width:260px}
 .spinner{width:45px;height:45px;border:5px solid rgba(255,255,255,.17);border-top-color:var(--accent);border-radius:50%;margin:0 auto 12px;animation:spin .8s linear infinite}
 .loadProgress{height:8px;background:#29313c;border-radius:999px;overflow:hidden;margin-top:12px;display:none}
@@ -333,9 +335,10 @@ dialog textarea{width:100%;min-height:120px;padding:8px}
 </script>
 </head>
 <body>
+<div id="inferenceRing" class="inference-ring" hidden role="status" aria-label="LiteRT inference in progress"></div>
 <div class="app">
   <div class="topbar">
-    <div class="brand">CV Waste Web · LiteRT <span class="badge">Build 2026-12-02 · Lazy ZIP I/O fix</span></div>
+    <div class="brand">CV Waste Web · LiteRT <span class="badge">Build 2026-12-10 · Disk projects</span></div>
     <label class="small" for="taskMode">Task</label>
     <select id="taskMode" title="Annotation format for the current dataset">
       <option value="detect">Detection · BBOX</option>
@@ -352,7 +355,7 @@ dialog textarea{width:100%;min-height:120px;padding:8px}
     <button id="saveBtn" class="primary">Save Annotation</button>
     <button id="saveAnnotatedBtn">Save Annotated PNG</button>
     <div class="spacer"></div>
-    <button id="saveProjectBtn" style="background:#214b3b;border-color:#42765b;color:#d9f4e3">Save Project</button><button id="openProjectBtn">Open Project</button><input id="projectFile" type="file" accept=".zip,application/zip" hidden>
+    <button id="saveProjectBtn" style="background:#214b3b;border-color:#42765b;color:#d9f4e3">Save Project</button><button id="openProjectBtn">Open Project</button><button id="openExtractedProjectBtn" title="Reopen a previously unpacked project folder">Open Extracted Project</button><input id="projectFile" type="file" accept=".zip,application/zip" hidden>
     <button id="saveSessionBtn" title="Save the current app settings and session metadata to a local JSON file">Save Session</button>
     <button id="loadSessionBtn" title="Load app settings and session metadata from a local JSON file">Load Session</button>
     <input id="sessionFileInput" class="hidden" type="file" accept=".json,application/json">
@@ -708,6 +711,7 @@ dialog textarea{width:100%;min-height:120px;padding:8px}
 </dialog>
 
 <dialog id="projectDialog" style="width:min(510px,92vw);padding:20px"><h2 style="margin:0 0 14px;font-size:19px">Save Project</h2><label class="small">Project name</label><input id="projectName" type="text" style="width:100%;padding:8px;margin:5px 0 12px"><label class="small">Archive contents</label><select id="projectScope" style="width:100%;padding:8px;margin:5px 0 10px"><option value="complete">Complete working folder (all files and subfolders)</option><option value="dataset">Annotation dataset (images and labels)</option><option value="labels">Annotations and settings only (no images)</option></select><label class="row small"><input id="projectEdits" type="checkbox" checked> Include unsaved annotation edits</label><label class="row small"><input id="projectFolders" type="checkbox" checked> Include separate labels and output folders</label><label class="row small"><input id="projectModel" type="checkbox" checked> Include local AI model, if available</label><label class="row small"><input id="projectReview" type="checkbox" checked> Include audit review and decisions</label><p class="small">Original files remain unchanged. The ZIP contains a separate snapshot of the active YOLO labels. Complete folders may contain large or unrelated files; review your selection.</p><div id="projectProgress" class="small" role="status" style="overflow-wrap:anywhere;min-height:32px;margin:10px 0"></div><div class="row"><span class="grow"></span><button id="projectCancel">Cancel</button><button id="projectGo" class="primary">Save ZIP</button></div></dialog>
+<dialog id="projectOpenDialog" style="width:min(510px,92vw);padding:20px"><h2 id="projectOpenTitle" style="margin:0 0 14px;font-size:19px">Open Project</h2><p id="projectOpenMessage" class="small" style="overflow-wrap:anywhere;white-space:pre-line"></p><progress id="projectOpenProgress" hidden style="width:100%;margin:12px 0" max="1" value="0"></progress><div class="row" style="justify-content:flex-end"><button id="projectOpenCancel">Cancel</button><button id="projectOpenChoose" class="primary">Choose folder</button></div></dialog>
 <script type="module">
 "use strict";
 
@@ -1713,7 +1717,17 @@ function yoloText(r){
     return vals.join(" ");
   }).join("\n")+(r.annotations.length?"\n":"");
 }
-async function saveCurrent(silent=false){
+let projectSaveTail=Promise.resolve();
+function saveCurrent(silent=false){
+  const r=rec(),dataset=records,output=saveDirectoryHandle;
+  if(archiveRecordSet!==dataset)return saveCurrentNow(silent);
+  const job=projectSaveTail.then(()=>{
+    if(records!==dataset||rec()!==r||saveDirectoryHandle!==output)return false;
+    return saveCurrentNow(silent);
+  });
+  projectSaveTail=job.catch(()=>false);return job;
+}
+async function saveCurrentNow(silent=false){
   const r=rec();if(!r)return false;
   if(r.pendingLabelSource){status("Save blocked: the annotation has not been loaded.");return false}
   if(r.labelModeMismatch){
@@ -1729,7 +1743,8 @@ async function saveCurrent(silent=false){
     if(!silent)status(`Example annotations for ${r.name} saved in RAM only. Open a working folder for disk saving.`);
     return true;
   }
-  const text=yoloText(r);
+  const savedAnnotations=r.annotations.map(a=>a.slice()),savedConfidences=r.confidences.slice();
+  const text=yoloText({...r,annotations:savedAnnotations});
   try{
     if(!saveDirectoryHandle){
       const handle=await chooseSaveDirectory();
@@ -1738,10 +1753,11 @@ async function saveCurrent(silent=false){
     const fileHandle=await saveDirectoryHandle.getFileHandle(r.stem+".txt",{create:true});
     const writable=await fileHandle.createWritable();
     await writable.write(text);await writable.close();
-    r.labelModeMismatch=false;r.dirty=false;r.savedLabelText=text;
-    r.lastSavedAnnotations=r.annotations.map(a=>a.slice());
-    r.lastSavedConfidences=r.confidences.slice();
+    r.labelModeMismatch=false;r.savedLabelText=text;
+    r.lastSavedAnnotations=savedAnnotations;r.lastSavedConfidences=savedConfidences;
+    r.dirty=JSON.stringify(r.annotations)!==JSON.stringify(savedAnnotations)||JSON.stringify(r.confidences)!==JSON.stringify(savedConfidences);
     renderImageList();
+    if(r.dirty){status("Saved earlier edits; newer edits are still unsaved. Save again.");return false}
     if(!silent)status(`Saved ${r.stem}.txt → ${saveDirectoryHandle.name}`);
     return true;
   }catch(e){status(`Save failed: ${e?.message||e}`);return false}
@@ -2579,13 +2595,17 @@ async function showRecord(idx,doAuto=true,{immediateLoad=false}={}){
     else if(els.autoSave.checked){
       const saved=await saveCurrent(true);
       if(!saved){status("Navigation cancelled because the annotation was not saved.");return}
-    }else discardUnsavedAnnotations(previous);
+    }else{
+      if(archiveRecordSet===records&&!confirm('Auto save is off. Discard unsaved changes to this project image?'))return;
+      discardUnsavedAnnotations(previous);
+    }
   }
   if(navId!==navigationSequence||dataset!==records)return;
   const target=dataset[idx];pinRecord(target);
   try{
     if(!await ensureRecordDecoded(target,{showOverlay:true,immediate:immediateLoad}))return;
     if(navId!==navigationSequence||dataset!==records)return;
+    if(doAuto&&archiveRecordSet===records&&previous===rec()&&previous?.dirty){status("Navigation paused: new edits arrived while loading. Save or navigate again.");return}
     cancelDraftPolygon(false);
     if(current!==idx){const nextPending=firstPendingFinding(idx);reviewSelectedFinding=nextPending>=0?nextPending:0}
     current=idx;selected=null;selectedVertex=null;multi.clear();undoStack=[];mode="select";
@@ -3987,12 +4007,12 @@ async function refreshRepoModelSelector({force=false}={}){
   }
 }
 
-async function ensureYoloRuntime(){
+async function ensureYoloRuntime({quiet=false}={}){
   if(YOLO)return YOLO;
   if(runtimeLoadPromise)return runtimeLoadPromise;
 
   runtimeLoadPromise=(async()=>{
-    showLoading("Loading LiteRT.js runtime…","Initializing @ultralytics/yolo and LiteRT.js");
+    if(!quiet)showLoading("Loading LiteRT.js runtime…","Initializing @ultralytics/yolo and LiteRT.js");
     try{
       const mod=await import("@ultralytics/yolo");
       if(!mod?.YOLO)throw new Error("@ultralytics/yolo loaded without a YOLO export.");
@@ -4002,7 +4022,7 @@ async function ensureYoloRuntime(){
       runtimeLoadPromise=null;
       throw new Error(`Could not initialize browser YOLO/LiteRT runtime: ${e?.message||e}`);
     }finally{
-      hideLoading();
+      if(!quiet)hideLoading();
     }
   })();
 
@@ -4027,7 +4047,7 @@ function modelClassesMatchDataset(){
   return modelClassNames.every((name,i)=>name.trim()===String(classNames[i]??"").trim());
 }
 
-async function loadCurrentModel(){
+async function loadCurrentModel({quiet=false}={}){
   if(!currentModelFile){
     currentModel=null;
     modelClassNames=[];
@@ -4040,10 +4060,10 @@ async function loadCurrentModel(){
   const display=currentModelDisplayName||modelDisplayName(currentModelFile.name);
   const source=modelSourceText()||"Model";
   setModelState("loading",`${display} from ${source}`);
-  showLoading("Loading LiteRT model…",`${display} · ${source}\nPreparing LiteRT.js backend`);
+  if(!quiet)showLoading("Loading LiteRT model…",`${display} · ${source}\nPreparing LiteRT.js backend`);
 
   try{
-    const Runtime=await ensureYoloRuntime();
+    const Runtime=await ensureYoloRuntime({quiet});
 
     // The .tflite bytes select the LiteRT.js backend automatically.
     const model=await Runtime.load(currentModelFile);
@@ -4074,7 +4094,7 @@ async function loadCurrentModel(){
     console.error("LiteRT model load failed:",e);
     throw e;
   }finally{
-    hideLoading();
+    if(!quiet)hideLoading();
   }
 }
 
@@ -4187,7 +4207,7 @@ async function inferResults(conf=+els.conf.value,iou=+els.iou.value){
   try{
 
   if(modelLoadState!=="ready"||!currentModel){
-    const model=await loadCurrentModel();
+    const model=await loadCurrentModel({quiet:true});
     if(!model)throw new Error("LiteRT model is not ready.");
   }
   const model=currentModel;
@@ -4331,29 +4351,56 @@ async function segmentationEntriesFromResults(results,r){
     const rx=r.width/mw,ry=r.height/mh,ann=[Number(b.cls)];
     for(const p of pts)ann.push(clamp(p.x*rx,0,r.width),clamp(p.y*ry,0,r.height));
     if((ann.length-1)/2>=3)out.push({ann,score:Number(b.conf),name:b.name});
-    if(i%5===4){els.loadText.textContent=`Extracting polygon ${i+1}/${boxes.length}`;await new Promise(requestAnimationFrame)}
+    if(i%5===4){await new Promise(requestAnimationFrame)}
   }
   if(!out.length)throw new Error("Segmentation masks were returned, but no editable polygon contours could be extracted.");
   return out;
 }
 
-async function runYolo(append=false){
+// One FIFO for click and full-image inference. Only the small cursor indicator
+// remains active across queued requests; it never intercepts pointer events.
+let inferenceTail=Promise.resolve(),inferencePending=0,inferencePointer=null;
+const inferenceRing=$('inferenceRing');
+function placeInferenceRing(){
+  const p=inferencePointer||{x:innerWidth/2,y:innerHeight/2};
+  inferenceRing.style.left=Math.max(0,p.x+40>innerWidth?p.x-38:p.x+15)+'px';
+  inferenceRing.style.top=Math.max(0,p.y+40>innerHeight?p.y-38:p.y+15)+'px';
+}
+function updateInferencePointer(ev){inferencePointer={x:ev.clientX,y:ev.clientY};if(inferencePending)placeInferenceRing()}
+window.addEventListener('pointermove',updateInferencePointer,{passive:true});
+window.addEventListener('pointerdown',updateInferencePointer,{passive:true,capture:true});
+function queueInference(work){
+  const r=rec(),file=currentModelFile,task=projectMode;
+  if(!r||!file)return Promise.resolve();
+  inferencePending++;placeInferenceRing();inferenceRing.hidden=false;
+  const valid=()=>rec()===r&&currentModelFile===file&&projectMode===task;
+  const job=inferenceTail.then(async()=>{
+    if(!valid())return;
+    await work(valid);
+  }).finally(()=>{if(--inferencePending===0)inferenceRing.hidden=true});
+  inferenceTail=job.catch(e=>console.error('Inference queue:',e));
+  return job;
+}
+function runYolo(append=false){
+  if(!rec()){status("Load an image before running YOLO.");return}
+  if(!currentModelFile){status("Select a .tflite model first.");return}
+  return queueInference(valid=>runYoloNow(append,valid));
+}
+async function runYoloNow(append,valid){
   const r=rec();
   if(!r){status("Load an image before running YOLO.");return}
   if(!currentModelFile){status("Select a .tflite model first.");return}
 
   try{
-    showLoading(projectMode==="detect"?"Running LiteRT YOLO detection…":"Running LiteRT YOLO segmentation…",currentModelFile.name);
     const results=await inferResults();
+    if(!valid())return;
     let entries;
     if(projectMode==="detect"){
       entries=detectionEntriesFromResults(results);
     }else{
       entries=await segmentationEntriesFromResults(results,r);
     }
-    hideLoading();
-
-    if(rec()!==r){status("Inference result ignored because the active image changed.");return}
+    if(!valid()){status("Inference result ignored because the active image or model changed.");return}
     // Keep every model-predicted class ID. Do not require dataset class names to match.
     // The canvas already displays a fallback "Class N" label for unknown IDs.
     console.info("YOLO predicted class IDs:",
@@ -4364,7 +4411,6 @@ async function runYolo(append=false){
     selected=null;selectedVertex=null;multi.clear();markDirty();refreshAll();
     status(`LiteRT YOLO: ${entries.length} ${objectWord(entries.length!==1)} added with model-predicted class IDs.`);
   }catch(e){
-    try{hideLoading()}catch{}
     const detail=e?.stack||e?.message||String(e);
     status(`Inference error: ${detail}`);
     els.modelStatus.textContent=`Inference error: ${e?.message||e}`;
@@ -4373,11 +4419,12 @@ async function runYolo(append=false){
 }
 els.runYoloBtn.onclick=()=>runYolo(false);
 
-async function singleClickPrediction(x,y){
+function singleClickPrediction(x,y){return queueInference(valid=>singleClickPredictionNow(x,y,valid))}
+async function singleClickPredictionNow(x,y,valid){
   const r=rec();if(!r||!currentModelFile)return;
   try{
-    showLoading("Single-click LiteRT prediction…",currentModelFile.name);
     const results=await inferResults(0.01,0.95);
+    if(!valid())return;
     let candidates;
     if(projectMode==="detect"){
       candidates=detectionEntriesFromResults(results)
@@ -4386,8 +4433,7 @@ async function singleClickPrediction(x,y){
       candidates=(await segmentationEntriesFromResults(results,r))
         .filter(e=>pointInPolygonAnn(x,y,e.ann));
     }
-    hideLoading();
-    if(rec()!==r){status("Inference result ignored because the active image changed.");return}
+    if(!valid()){status("Inference result ignored because the active image or model changed.");return}
     candidates.sort((a,b)=>b.score-a.score);
     if(!candidates.length){status(`No predicted ${objectWord()} contains that point.`);return}
     pushUndo();const e=candidates[0];
@@ -4395,7 +4441,6 @@ async function singleClickPrediction(x,y){
     markDirty();refreshAll();
     status(`ALT+Click: added ${objectWord()} using model-predicted class ID ${e.ann[0]}.`);
   }catch(e){
-    try{hideLoading()}catch{}
     status(`Single-click prediction error: ${e?.stack||e?.message||e}`);
   }
 }
@@ -4432,9 +4477,6 @@ function projectBlobReader(z,blob,path){
 }
 const textBlob=s=>new Blob([s],{type:'text/plain'});
 function safeProjectPath(p){if(typeof p!=='string'||p.includes('\\')||p.includes('\0')||p.split('/').some(s=>!s||s==='.'||s==='..'||s.includes(':')))throw Error('Unsafe archive path: '+p);return p}
-// ZIP descriptors expose the same getFile interface as local handles. No entry
-// is extracted until the consumer explicitly asks for it.
-function archiveSource(entry,z,name){return {name,size:entry.uncompressedSize,handle:{async getFile(){const blob=await entry.getData(new z.BlobWriter(),{checkSignature:true});return new File([blob],name)}}}}
 async function projectSourceSize(source){if(Number.isFinite(source.size))return source.size;return (await openFileSource(source)).size}
 function snapshotLabelSource(r,includeEdits){
   if(r.pendingLabelSource)return r.pendingLabelSource;
@@ -4459,10 +4501,10 @@ $('projectGo').onclick=async()=>{
   projectStage='scanning project files';projectProgress('Scanning project files…');const files=new Map();const cfg=sessionSnapshot();const manifest={format:'CV Waste Web Project',version:1,scope:mode,session:cfg,records:[],view:{zoom,offsetX,offsetY},review:null};
   if(mode==='complete'){
    if(directoryHandle)await collectProjectFolder(directoryHandle,'working_folder',files,signal);
-   if(archiveFiles&&archiveRecordSet===records){for(const [p,b] of archiveFiles)if((!directoryHandle&&p.startsWith('working_folder/'))||(includeFolders&&(p.startsWith('labels/')||p.startsWith('annotation_output/'))))files.set(p,b);}
-   if(!directoryHandle&&archiveRecordSet!==records)throw Error('Complete folder backup requires a working folder. Choose dataset only.');
+   // Auxiliary extracted project folders are included below, using local handles.
+   if(!directoryHandle)throw Error('Complete folder backup requires a working folder. Choose dataset only.');
   }
-  if(includeFolders){if(labelsDirectoryHandle&&labelsDirectoryHandle!==directoryHandle)await collectProjectFolder(labelsDirectoryHandle,'labels',files,signal);if(saveDirectoryHandle&&saveDirectoryHandle!==directoryHandle&&saveDirectoryHandle!==labelsDirectoryHandle&&!saveDirectoryHandle.projectMemory)await collectProjectFolder(saveDirectoryHandle,'annotation_output',files,signal)}
+  if(includeFolders){if(labelsDirectoryHandle&&labelsDirectoryHandle!==directoryHandle)await collectProjectFolder(labelsDirectoryHandle,'labels',files,signal);if(saveDirectoryHandle&&saveDirectoryHandle!==directoryHandle&&saveDirectoryHandle!==labelsDirectoryHandle)await collectProjectFolder(saveDirectoryHandle,'annotation_output',files,signal)}
   if(includeFolders&&archiveFiles&&archiveRecordSet===records)for(const [p,b] of archiveFiles)if(p.startsWith('labels/')||p.startsWith('annotation_output/'))if(!files.has(p))files.set(p,b);
   if(mode!=='complete')for(const p of [...files.keys()])if(!/\.(txt|json|csv|yaml|yml)$/i.test(p))files.delete(p);
   const stems=new Set();for(const r of records){signal.throwIfAborted();const key=r.stem.toLowerCase();if(stems.has(key))throw Error('Duplicate image stems cannot share YOLO labels: '+r.stem);stems.add(key);
@@ -4480,32 +4522,158 @@ $('projectGo').onclick=async()=>{
   signal.throwIfAborted();projectStage='finalizing ZIP';const result=await writer.close();writable=null;if(!destination)downloadBlob(result,name);projectDialog.close();status(`Project saved: ${name} · ${files.size} files. Original folder unchanged.`);
  }catch(e){console.error('Project save failed at '+projectStage,e);if(writable)try{await writable.abort()}catch{}projectProgress(signal.aborted||e.name==='AbortError'?'Project save cancelled.':`Project save failed (${projectStage}): ${e.message||e}`)}finally{projectAbort=null;projectBusy(false)}
 };
-// A RAM annotation output handle uses the same write interface as a local folder.
-function projectMemoryHandle(map){return {name:'Project RAM · save ZIP to persist',projectMemory:true,async getFileHandle(name){return {async createWritable(){let data;return {async write(v){data=v},async close(){map.set(safeProjectPath('snapshot_labels/'+name),textBlob(data))}}}}}}}
-$('openProjectBtn').onclick=()=>{$('projectFile').value='';$('projectFile').click()};
-$('projectFile').onchange=async()=>{
- const file=$('projectFile').files[0];if(!file)return;if(records.some(r=>r.dirty)&&!confirm('Open project and replace current workspace? Unsaved edits may be lost.'))return;
- let reader,keepReader=false;try{
-  showLoading('Opening project…',file.name);const z=await projectZip();reader=new z.ZipReader(projectBlobReader(z,file,file.name));const entries=await reader.getEntries();const index=new Map();for(const e of entries){if(e.directory)continue;const p=safeProjectPath(e.filename);if(index.has(p))throw Error('Duplicate archive entry: '+p);index.set(p,e)}
-  async function get(p){const e=index.get(p);if(!e)throw Error('Missing archive entry: '+p);return e.getData(new z.BlobWriter(),{checkSignature:true})}
-  const m=JSON.parse(await (await get('project.json')).text());if(m.format!=='CV Waste Web Project'||m.version!==1||!validSessionObject(m.session)||!Array.isArray(m.records)||!m.records.length)throw Error('Unsupported project manifest.');
-  // Keep the Blob-backed reader alive through entry descriptors. Only the
-  // manifest and the initial displayed image/label are extracted at startup.
-  const map=new Map();for(const [p,e] of index)map.set(p,archiveSource(e,z,p.split('/').pop()));
-  let source=null;if(m.scope==='labels'){hideLoading();alert('This project does not contain images. Select the original working folder to reconnect them.');if(!window.showDirectoryPicker)throw Error('Folder picker unavailable.');source=await showDirectoryPicker({mode:'read'});}
-  const input=[],seen=new Set();for(const r of m.records){safeProjectPath(r.imagePath);safeProjectPath(r.labelPath);if(typeof r.name!=='string'||r.name.includes('/')||r.name.includes('\\')||seen.has(r.name.toLowerCase()))throw Error('Invalid or duplicate image name.');seen.add(r.name.toLowerCase());
-    const b=source?{name:r.name,handle:await source.getFileHandle(r.name)}:map.get(r.imagePath);
-    if(!b||!IMAGE_FILE_EXTENSIONS.has(ext(r.name))||(source&&await projectSourceSize(b)!==r.size))throw Error('Missing or mismatched image: '+r.name);
-    input.push({...b,name:r.name});const lab=map.get(r.labelPath);if(!lab)throw Error('Missing labels for '+r.name);input.push({...lab,name:stem(r.name)+'.txt'});
+// Disk-backed project import. The manifest is committed last, so a partially
+// extracted folder is never offered as a successfully opened project.
+const projectOpenDialog=$('projectOpenDialog');
+let projectOpening=false;
+function chooseProjectFolder(title,message,mode='readwrite'){
+  return new Promise((resolve,reject)=>{
+    const choose=$('projectOpenChoose'),cancel=$('projectOpenCancel');
+    $('projectOpenTitle').textContent=title;$('projectOpenMessage').textContent=message;
+    $('projectOpenProgress').hidden=true;choose.hidden=false;choose.disabled=false;
+    const finish=(value,error)=>{
+      choose.onclick=null;cancel.onclick=null;projectOpenDialog.oncancel=null;projectOpenDialog.close();
+      if(error)reject(error);else resolve(value);
+    };
+    cancel.onclick=()=>finish(null);projectOpenDialog.oncancel=e=>{e.preventDefault();finish(null)};
+    choose.onclick=async()=>{
+      choose.disabled=true;cancel.disabled=true;
+      try{finish(await showDirectoryPicker({mode}))}catch(e){if(e.name==='AbortError')choose.disabled=false;else finish(null,e)}
+      finally{cancel.disabled=false}
+    };
+    projectOpenDialog.showModal();
+  });
+}
+function validateProjectManifest(m,paths){
+  if(m?.format!=='CV Waste Web Project'||m.version!==1||!validSessionObject(m.session)||!Array.isArray(m.records)||!m.records.length||!['complete','dataset','labels'].includes(m.scope))throw Error('Unsupported project manifest.');
+  const names=new Set(),stems=new Set();
+  for(const r of m.records){
+    safeProjectPath(r.name);if(r.name.includes('/')||!IMAGE_FILE_EXTENSIONS.has(ext(r.name)))throw Error('Invalid image name: '+r.name);
+    const name=r.name.normalize('NFC').toLowerCase(),key=labelKey(r.name);
+    if(names.has(name)||stems.has(key))throw Error('Duplicate image name or label stem: '+r.name);
+    names.add(name);stems.add(key);
+    if(r.imagePath!==safeProjectPath('working_folder/'+r.name)||r.labelPath!==safeProjectPath('snapshot_labels/'+stem(r.name)+'.txt'))throw Error('Unexpected image/label path: '+r.name);
+    if(m.scope!=='labels'&&!paths.has(r.imagePath))throw Error('Missing image: '+r.name);
+    if(!paths.has(r.labelPath))throw Error('Missing labels: '+r.name);
   }
-  await loadFiles(input,false,m.session);keepReader=true;setExampleMode(false);pendingSessionRestore=null;directoryHandle=source;labelsDirectoryHandle=null;setLabelsSourceLabel('Project snapshot');setSaveDirectory(projectMemoryHandle(map));archiveFiles=map;archiveRecordSet=records;applySessionSettings(m.session);
+  if(m.modelPath&&(!safeProjectPath(m.modelPath).startsWith('models/')||!paths.has(m.modelPath)))throw Error('Missing or invalid model path.');
+}
+async function projectPathHandle(root,path,{create=false,dirs=null}={}){
+  const parts=safeProjectPath(path).split('/'),name=parts.pop();let dir=root,prefix='';
+  for(const part of parts){prefix+=(prefix?'/':'')+part;if(dirs?.has(prefix))dir=dirs.get(prefix);else{dir=await dir.getDirectoryHandle(part,{create});dirs?.set(prefix,dir)}}
+  return dir.getFileHandle(name,{create});
+}
+function validateArchivePaths(index){
+  // Refuse ambiguous paths on case-insensitive filesystems before writing.
+  const seen=new Map();
+  for(const p of index.keys()){
+    const parts=p.split('/');for(let i=1;i<=parts.length;i++){
+      if(/[<>"|?*\x00-\x1f]|[. ]$/.test(parts[i-1])||/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(parts[i-1]))throw Error('Non-portable archive path: '+p);
+      const exact=parts.slice(0,i).join('/'),key=exact.normalize('NFC').toLowerCase(),kind=i===parts.length?'file':'directory';
+      const prior=seen.get(key);if(prior&&(prior.exact!==exact||prior.kind!==kind))throw Error('Conflicting archive paths: '+p);seen.set(key,{exact,kind});
+    }
+  }
+}
+async function extractProject(index,root){
+  for await(const unused of root.entries())throw Error('Choose a new, empty folder. Existing files will never be overwritten.');
+  const controller=new AbortController(),signal=controller.signal;
+  const choose=$('projectOpenChoose'),cancel=$('projectOpenCancel'),progress=$('projectOpenProgress'),message=$('projectOpenMessage');
+  $('projectOpenTitle').textContent='Extracting project to disk';choose.hidden=true;progress.hidden=false;progress.max=index.size;progress.value=0;
+  cancel.onclick=()=>{controller.abort();cancel.disabled=true;message.textContent='Cancelling extraction…'};
+  projectOpenDialog.oncancel=e=>{e.preventDefault();cancel.click()};projectOpenDialog.showModal();
+  const dirs=new Map();let count=0;
+  try{
+    // Extract the manifest only after every other file has been written and verified.
+    const paths=[...index.keys()].filter(p=>p!=='project.json').concat('project.json');
+    for(const p of paths){
+      signal.throwIfAborted();message.textContent=`${count+1} / ${paths.length} · ${p}\nDestination: ${root.name}`;
+      const handle=await projectPathHandle(root,p,{create:true,dirs});
+      const out=await handle.createWritable();
+      try{
+        await index.get(p).getData(out,{checkSignature:true,preventClose:true,signal});
+        signal.throwIfAborted();await out.close();
+      }catch(e){try{await out.abort()}catch{}throw e}
+      progress.value=++count;
+    }
+  }catch(e){
+    // Only the completion marker is removed; partial files are left visible.
+    try{await root.removeEntry('project.json')}catch{}
+    throw Error(`${e.name==='AbortError'?'Extraction cancelled':e.message||e}. Partial files may remain in ${root.name}; choose a different empty folder to retry.`);
+  }finally{cancel.disabled=false;cancel.onclick=null;projectOpenDialog.oncancel=null;projectOpenDialog.close();progress.hidden=true;choose.hidden=false}
+}
+async function diskProjectFiles(root){
+  const map=new Map();for await(const [name,h] of root.entries()){
+    if(h.kind==='file')map.set(safeProjectPath(name),{name,handle:h});
+    else if(h.kind==='directory')await collectProjectFolder(h,safeProjectPath(name),map,new AbortController().signal);
+  }return map;
+}
+async function openDiskProject(root,m,map){
+  validateProjectManifest(m,map);
+  let source;
+  if(m.scope==='labels'){
+    source=await chooseProjectFolder('Reconnect original images','This annotations-only archive has no images. Choose the original image folder. Annotations will be saved in the extracted project, not the original image folder.','read');
+    if(!source)return false;
+  }else source=await root.getDirectoryHandle('working_folder');
+  const labels=await root.getDirectoryHandle('snapshot_labels');
+  const input=[];
+  for(const r of m.records){
+    const b=m.scope==='labels'?{name:r.name,handle:await source.getFileHandle(r.name)}:map.get(r.imagePath);
+    if(m.scope==='labels'&&await projectSourceSize(b)!==r.size)throw Error('Missing or mismatched image: '+r.name);
+    input.push({...b,name:r.name,size:r.size});input.push({...map.get(r.labelPath),name:stem(r.name)+'.txt'});
+  }
+  if(map.has('snapshot_labels/class_names.txt'))input.push({...map.get('snapshot_labels/class_names.txt'),name:'class_names.txt'});
+  // Resolve optional model before committing the new dataset, not after it.
+  const modelFile=m.modelPath?await openFileSource(map.get(m.modelPath)):null;
+  await loadFiles(input,false,m.session);
+  setExampleMode(false);pendingSessionRestore=null;directoryHandle=source;labelsDirectoryHandle=labels;
+  setLabelsSourceLabel(root.name+'/snapshot_labels');setSaveDirectory(labels);
+  archiveFiles=map;archiveRecordSet=records;applySessionSettings(m.session);
+  // Project opens default to disk autosave, even for older archives with it off.
+  els.autoSave.checked=true;savePrefs();
   if(m.review){reviewRows=Array.isArray(m.review.rows)?m.review.rows:[];reviewCsvName=m.review.name||'suspicious_annotations.csv';reviewStatuses=new Map(m.review.statuses||[]);reviewDecisions=new Map(m.review.decisions||[]);reviewTaskSelected=!!m.review.task;reviewActive=!!m.review.active;buildReviewIndex();els.taskMode.value=reviewTaskSelected?'review':projectMode;els.reviewFilter.value=m.review.filter||'pending';updateTaskUI();updateReviewUI()}
   const pos=m.session.position||{};let idx=records.findIndex(r=>r.name===pos.imageName);if(idx<0)idx=clamp(Number(pos.imageIndex)||0,0,records.length-1);if(current!==idx)await showRecord(idx,false);if(m.view&&[m.view.zoom,m.view.offsetX,m.view.offsetY].every(Number.isFinite)){zoom=clamp(m.view.zoom,.01,100);offsetX=m.view.offsetX;offsetY=m.view.offsetY;requestDraw()}
   if(m.review){reviewSelectedFinding=Number(m.review.finding)||0;updateReviewUI();renderImageList();refreshProgress()}
-  currentModel=null;currentModelFile=null;localModelFile=null;currentModelSource=null;modelClassNames=[];setModelState('idle','Project restored; select or load a model.');if(m.modelPath&&map.has(m.modelPath)){const modelFile=await openFileSource(map.get(m.modelPath));localModelFile=modelFile;currentModelFile=modelFile;currentModelSource='local';currentModelDisplayName=modelFile.name;els.modelFileName.textContent=modelFile.name+' · ready to load'}
-  status(`Project opened · ${records.length} images. Save Project to persist RAM changes.`);
- }catch(e){status(`Project open failed: ${e.message||e}`)}finally{if(reader&&!keepReader)await reader.close().catch(()=>{});hideLoading()}
+  currentModel=null;currentModelFile=null;localModelFile=null;currentModelSource=null;modelClassNames=[];setModelState('idle','Project restored; select or load a model.');if(modelFile){localModelFile=modelFile;currentModelFile=modelFile;currentModelSource='local';currentModelDisplayName=modelFile.name;els.modelFileName.textContent=modelFile.name+' · ready to load'}
+  status(`Disk project opened · ${records.length} images · ${root.name}/snapshot_labels · autosave ON.`);return true;
+}
+function allowProjectOpen(){
+  if(projectOpening)return false;
+  if(!window.showDirectoryPicker){status('Project opening requires Chromium with local folder writing support. No RAM-only fallback.');return false}
+  return !records.some(r=>r.dirty)||confirm('Open project and replace current workspace? Unsaved edits may be lost.');
+}
+$('openProjectBtn').onclick=()=>{if(!projectOpening){$('projectFile').value='';$('projectFile').click()}};
+$('projectFile').onchange=async()=>{
+  const file=$('projectFile').files[0];if(!file||!allowProjectOpen())return;
+  projectOpening=true;let reader;
+  try{
+    const root=await chooseProjectFolder('Unpack project','Choose a new, empty local folder. All project files will be extracted there before annotation begins. The original ZIP will remain unchanged.');
+    if(!root){status('Project open cancelled.');return}
+    showLoading('Reading project index…',file.name);
+    const z=await projectZip();reader=new z.ZipReader(projectBlobReader(z,file,file.name));
+    const index=new Map();for(const e of await reader.getEntries()){if(e.directory)continue;const p=safeProjectPath(e.filename);if(index.has(p))throw Error('Duplicate archive entry: '+p);index.set(p,e)}
+    validateArchivePaths(index);
+    if(!index.has('project.json'))throw Error('Missing project manifest.');
+    const m=JSON.parse(await (await index.get('project.json').getData(new z.BlobWriter(),{checkSignature:true})).text());
+    validateProjectManifest(m,index);hideLoading();
+    await extractProject(index,root);await reader.close();reader=null;
+    // Only real filesystem handles enter the record cache. The ZIP is no longer needed.
+    if(!await openDiskProject(root,m,await diskProjectFiles(root)))status('Project extracted; reconnect images with Open Extracted Project.');
+  }catch(e){console.error('Project open failed:',e);status(`Project open failed: ${e.message||e}`);alert(`Project open failed: ${e.message||e}`)}
+  finally{if(reader)await reader.close().catch(()=>{});hideLoading();projectOpening=false;$('projectFile').value=''}
 };
+$('openExtractedProjectBtn').onclick=async()=>{
+  if(!allowProjectOpen())return;projectOpening=true;
+  try{
+    const root=await chooseProjectFolder('Open extracted project','Choose the folder containing project.json, working_folder and snapshot_labels (annotations-only projects may not include working_folder).');
+    if(!root)return;
+    const map=await diskProjectFiles(root);if(!map.has('project.json'))throw Error('No complete project manifest in this folder.');
+    const m=JSON.parse(await readLabelSource(map.get('project.json')));await openDiskProject(root,m,map);
+  }catch(e){console.error('Project reopen failed:',e);status(`Project reopen failed: ${e.message||e}`);alert(`Project reopen failed: ${e.message||e}`)}
+  finally{hideLoading();projectOpening=false}
+};
+window.addEventListener('beforeunload',e=>{
+  if(projectOpening||(archiveRecordSet===records&&records.some(r=>r.dirty))){e.preventDefault();e.returnValue=''}
+});
 
 /* initial */
 els.confVal.textContent=(+els.conf.value).toFixed(2);
