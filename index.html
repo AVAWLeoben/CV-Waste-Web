@@ -374,6 +374,14 @@ dialog textarea{width:100%;min-height:120px;padding:8px}
         </div>
         <div id="imageList" class="list"></div>
        </div>
+       <div class="section" id="overlapPanel">
+         <h3>Overlap review</h3>
+         <div class="row"><button id="overlapLoadBtn" class="grow" title="Load overlap_review.json (or .csv) saved by CV Waste Studio: Sanitise Datasets &gt; Overlapping labels &gt; Save list for CV-Waste-Web">Load overlap list</button><button id="overlapClearBtn" title="Close the overlap list and show all images again" disabled>Close</button></div>
+         <input id="overlapFileInput" class="hidden" type="file" accept=".json,.csv,application/json,text/csv">
+         <label class="row small"><input id="overlapOnly" type="checkbox" checked> Show only listed images</label>
+         <div id="overlapSummary" class="small" style="line-height:1.45">Open the dataset folder, then load the list saved by Studio (Sanitise &gt; Overlapping labels).</div>
+         <div id="overlapFindings" class="small" style="max-height:220px;overflow:auto;margin-top:6px;line-height:1.45"></div>
+       </div>
        <div class="section hidden" id="reviewPanel">
          <h3>Annotation review</h3>
          <div class="row"><button id="loadReviewBtn" class="grow">Load audit CSV</button></div>
@@ -642,6 +650,7 @@ dialog textarea{width:100%;min-height:120px;padding:8px}
         <input id="conf" type="range" min="0.01" max="0.95" step="0.01" value="0.70">
         <label class="small">NMS IoU <b id="iouVal">0.80</b></label>
         <input id="iou" type="range" min="0.10" max="0.95" step="0.01" value="0.80">
+        <label class="row small" title="Ultralytics NMS only compares boxes of the same class. With this on, overlapping boxes of different classes (e.g. Cu and Fe on one object) are also reduced to the strongest one."><input id="agnosticNms" type="checkbox" checked> Class-agnostic NMS (one box per object across classes)</label>
         <button id="runYoloBtn" class="primary" style="width:100%;margin-top:7px">Run YOLO inference</button>
         <div id="modelStatus" class="small" style="margin-top:7px">No LiteRT model loaded.</div>
         <div id="predictionHint" class="small" style="margin-top:7px">
@@ -743,7 +752,7 @@ const els={
   addVertexAtMouseBtn:$("addVertexAtMouseBtn"),vertexInsertHint:$("vertexInsertHint"),
  simplifyBtn:$("simplifyBtn"),simplifyAllBtn:$("simplifyAllBtn"),mergeBtn:$("mergeBtn"),containedBtn:$("containedBtn"),
  simplifyTol:$("simplifyTol"),simplifyVal:$("simplifyVal"),
- autoSave:$("autoSave"),showConf:$("showConf"),dedupeBtn:$("dedupeBtn"),deleteAllBtn:$("deleteAllBtn"),
+ autoSave:$("autoSave"),showConf:$("showConf"),agnosticNms:$("agnosticNms"),dedupeBtn:$("dedupeBtn"),deleteAllBtn:$("deleteAllBtn"),
  brightness:$("brightness"),brightnessVal:$("brightnessVal"),contrast:$("contrast"),contrastVal:$("contrastVal"),gamma:$("gamma"),gammaVal:$("gammaVal"),resetImageAdjustBtn:$("resetImageAdjustBtn"),
  magnifierEnabled:$("magnifierEnabled"),magnifierZoom:$("magnifierZoom"),magnifierZoomVal:$("magnifierZoomVal"),magnifierSize:$("magnifierSize"),magnifierSizeVal:$("magnifierSizeVal"),magnifierShape:$("magnifierShape"),
  boxList:$("boxList"),boxCount:$("boxCount"),objectTypeLabel:$("objectTypeLabel"),classesBtn:$("classesBtn"),
@@ -788,6 +797,9 @@ let reviewTaskSelected=false; // Review is a separate UI task using detection/BB
 // Review state must be initialized before the first updateTaskUI() call.
 // Otherwise a top-level let/const temporal dead zone prevents startup.
 let reviewActive=false;
+let overlapList=null,overlapSelected=0,overlapShownIndex=-1;
+const ov={panel:$("overlapPanel"),load:$("overlapLoadBtn"),clear:$("overlapClearBtn"),input:$("overlapFileInput"),
+  only:$("overlapOnly"),summary:$("overlapSummary"),findings:$("overlapFindings")};
 let reviewRows=[];
 let reviewByIndex=new Map();
 let reviewStatuses=new Map();
@@ -951,7 +963,7 @@ function savePrefs(){
   if(exampleMode)return; // The public demo must not overwrite real-folder preferences.
   localStorage.setItem("avaw_annotator_browser",JSON.stringify({
     classNames,classColors,projectMode,taskSelection:reviewTaskSelected?"review":projectMode,
-    autoSave:els.autoSave.checked,showConf:els.showConf.checked,
+    autoSave:els.autoSave.checked,showConf:els.showConf.checked,agnosticNms:els.agnosticNms.checked,
     conf:+els.conf.value,iou:+els.iou.value,simplifyTol:+els.simplifyTol.value,
     polyDrawMode:els.polyDrawMode.value,
     viewBrightness,viewContrast,viewGamma,
@@ -968,6 +980,7 @@ function loadPrefs(){
     reviewTaskSelected=p.taskSelection==="review"&&projectMode==="detect";
     els.autoSave.checked=!!p.autoSave;
     els.showConf.checked=p.showConf!==false;
+    els.agnosticNms.checked=p.agnosticNms!==false;
     if(p.conf)els.conf.value=p.conf;
     if(p.iou)els.iou.value=p.iou;
     if(Number.isFinite(+p.simplifyTol))els.simplifyTol.value=+p.simplifyTol;
@@ -2618,11 +2631,208 @@ async function showRecord(idx,doAuto=true,{immediateLoad=false}={}){
   finally{unpinRecord(target)}
 }
 
+// ---- Overlap review list (CV Waste Studio: Sanitise Datasets > Overlapping labels) ----
+function overlapFilterOn(){return !reviewActive&&!!overlapList&&ov.only.checked}
+function overlapSegments(p){return String(p||"").replace(/\\/g,"/").toLowerCase().split("/").filter(s=>s&&s!==".")}
+function overlapSide(s,name){
+  s=s||{};const box=Array.isArray(s.box)?s.box:String(s.box||"").trim()?String(s.box).trim().split(/\s+/):null;
+  const nums=box&&box.length===4?box.map(Number):null;
+  return {line:Math.trunc(Number(s.line))||0,cls:Math.trunc(Number(s.class)),name:String(s.name??name??""),
+    box:nums&&nums.every(Number.isFinite)?nums:null};
+}
+function parseCsvTable(text){
+  const out=[];let row=[],field="",quoted=false;
+  for(let i=0;i<text.length;i++){
+    const c=text[i];
+    if(c==='"'){if(quoted&&text[i+1]==='"'){field+='"';i++}else quoted=!quoted}
+    else if(c===","&&!quoted){row.push(field);field=""}
+    else if((c==="\n"||c==="\r")&&!quoted){if(c==="\r"&&text[i+1]==="\n")i++;row.push(field);if(row.some(x=>x.trim()))out.push(row);row=[];field=""}
+    else field+=c;
+  }
+  row.push(field);if(row.some(x=>x.trim()))out.push(row);
+  if(!out.length)return [];
+  const head=out.shift().map(x=>x.trim().toLowerCase());
+  return out.map(cells=>{const o={};head.forEach((k,i)=>o[k]=(cells[i]||"").trim());return o});
+}
+function parseOverlapList(text,fileName){
+  text=String(text).replace(/^\uFEFF/,"");
+  let images=[];
+  if(/\.json$/i.test(fileName)||text.trim().startsWith("{")){
+    const d=JSON.parse(text);
+    if(!d||!Array.isArray(d.images))throw new Error("This JSON is not an overlap list (no images).");
+    images=d.images.map(e=>({image:String(e.image||""),label:String(e.label||""),
+      findings:(e.findings||[]).map(f=>({kind:String(f.kind||""),iou:Number(f.iou)||0,a:overlapSide(f.a),b:overlapSide(f.b)}))}));
+  }else{
+    const rows=parseCsvTable(text);
+    if(rows.length&&!("line_a" in rows[0]&&"line_b" in rows[0]))throw new Error("CSV columns missing: line_a / line_b.");
+    const byImage=new Map();
+    for(const r of rows){
+      if(!r.image)continue;
+      if(!byImage.has(r.image))byImage.set(r.image,{image:r.image,label:r.label||"",findings:[]});
+      byImage.get(r.image).findings.push({kind:r.kind||"",iou:Number(r.iou)||0,
+        a:overlapSide({line:r.line_a,class:r.class_a,box:r.box_a},r.name_a),b:overlapSide({line:r.line_b,class:r.class_b,box:r.box_b},r.name_b)});
+    }
+    images=[...byImage.values()];
+  }
+  return images.filter(e=>e.image&&e.findings.length);
+}
+function buildOverlapIndex(){
+  const L=overlapList;if(!L)return;
+  L.dataset=records;L.byIndex=new Map();L.unmatched=[];L.ambiguous=[];
+  const byName=new Map();
+  records.forEach((r,i)=>{const k=reviewBaseName(r.name);if(!byName.has(k))byName.set(k,[]);byName.get(k).push(i)});
+  for(const e of L.images){
+    let m=byName.get(reviewBaseName(e.image))||[];
+    if(m.length>1){
+      // Same file name in several folders: prefer the longest matching path tail.
+      const want=overlapSegments(e.image);
+      const score=i=>{const have=overlapSegments(records[i].relativePath||records[i].name);let n=0;
+        while(n<want.length&&n<have.length&&want[want.length-1-n]===have[have.length-1-n])n++;return n};
+      const best=Math.max(...m.map(score));const top=m.filter(i=>score(i)===best);
+      if(top.length===1)m=top;
+    }
+    if(m.length!==1){(m.length?L.ambiguous:L.unmatched).push(e.image);continue}
+    if(!L.byIndex.has(m[0]))L.byIndex.set(m[0],[]);
+    L.byIndex.get(m[0]).push(...e.findings);
+  }
+  L.indices=[...L.byIndex.keys()].sort((a,b)=>a-b);
+}
+function overlapMatchBox(r,side,exclude=-1){
+  // Find the annotation for one side of a finding by class and coordinates, so the
+  // highlight follows the box after other boxes are deleted, and clears once fixed.
+  if(!r?.width||!r?.height||projectMode!=="detect")return -1;
+  if(!side.box){const i=side.line-1,a=r.annotations[i];return i!==exclude&&a&&a[0]===side.cls&&!r.dirty?i:-1}
+  const [x1,y1,x2,y2]=side.box,tx=Math.max(1.5,r.width*0.002),ty=Math.max(1.5,r.height*0.002);
+  let best=-1,err=Infinity;
+  r.annotations.forEach((a,i)=>{
+    if(i===exclude||a[0]!==side.cls)return;
+    const dx=Math.max(Math.abs(a[1]-x1*r.width),Math.abs(a[3]-x2*r.width));
+    const dy=Math.max(Math.abs(a[2]-y1*r.height),Math.abs(a[4]-y2*r.height));
+    if(dx<=tx&&dy<=ty&&dx+dy<err){best=i;err=dx+dy}
+  });
+  return best;
+}
+function overlapState(r,f){
+  if(!r?.width)return {known:false,open:true,a:-1,b:-1};
+  const a=overlapMatchBox(r,f.a),b=overlapMatchBox(r,f.b,a);
+  return {known:true,open:a>=0&&b>=0,a,b};
+}
+function overlapOpenCount(i){
+  const r=records[i],fs=overlapList?.byIndex.get(i)||[];
+  return r?.width?fs.filter(f=>overlapState(r,f).open).length:null;
+}
+function overlapClassName(side){return side.name||classNames[side.cls]||`Class ${side.cls}`}
+function overlapNextIndex(from,step){
+  const L=overlapList?.indices||[];if(!L.length)return -1;
+  if(step>0)return L.find(i=>i>from)??-1;
+  for(let k=L.length-1;k>=0;k--)if(L[k]<from)return L[k];
+  return -1;
+}
+function focusOverlapBoxes(ids){
+  const r=rec();if(!r||!ids.length)return;
+  const rect=els.stage.getBoundingClientRect();if(!rect.width||!rect.height)return;
+  const bx=ids.map(i=>r.annotations[i]);
+  const x1=Math.min(...bx.map(a=>a[1])),y1=Math.min(...bx.map(a=>a[2])),x2=Math.max(...bx.map(a=>a[3])),y2=Math.max(...bx.map(a=>a[4]));
+  const targetScale=Math.min(rect.width/Math.max((x2-x1)*2.8,1),rect.height/Math.max((y2-y1)*2.8,1));
+  zoom=Math.min(8,Math.max(1,targetScale/fitScale));
+  offsetX=rect.width/2-(x1+x2)/2*fitScale*zoom;offsetY=rect.height/2-(y1+y2)/2*fitScale*zoom;
+  requestDraw();
+}
+function selectOverlapBox(k,idx,focus=true){
+  overlapSelected=k;
+  const r=rec();if(!r||idx<0)return renderOverlapPanel();
+  selected=idx;selectedVertex=null;multi.clear();els.classSelect.value=r.annotations[idx][0];
+  renderBoxList();renderOverlapPanel();
+  if(focus){const st=overlapState(r,(overlapList.byIndex.get(current)||[])[k]);focusOverlapBoxes([st.a,st.b].filter(i=>i>=0))}
+  else requestDraw();
+}
+function deleteOverlapBox(k,idx){
+  const r=rec();if(!r||idx<0)return;
+  overlapSelected=k;pushUndo();r.annotations.splice(idx,1);r.confidences.splice(idx,1);
+  selected=null;selectedVertex=null;multi.clear();markDirty();refreshAll();
+  status("Box deleted. Save (or navigate with auto save) to write the label file.");
+}
+function renderOverlapPanel(){
+  ov.panel.classList.toggle("hidden",!!reviewTaskSelected||projectMode!=="detect");
+  ov.clear.disabled=!overlapList;ov.findings.replaceChildren();
+  if(!overlapList){ov.summary.textContent="Open the dataset folder, then load the list saved by Studio (Sanitise > Overlapping labels).";return}
+  const L=overlapList;
+  if(overlapShownIndex!==current){overlapShownIndex=current;overlapSelected=0}
+  let total=0,checked=0,fixed=0;
+  for(const i of L.indices){const n=L.byIndex.get(i).length;total+=n;const open=overlapOpenCount(i);if(open!==null){checked++;if(open===0)fixed++}}
+  const miss=[L.unmatched.length?`${L.unmatched.length} not found in this folder`:"",L.ambiguous.length?`${L.ambiguous.length} ambiguous names`:""].filter(Boolean).join(", ");
+  ov.summary.textContent=`${L.name}: ${L.indices.length} images, ${total} overlapping pairs`+(miss?` (${miss})`:"")+
+    `. Fixed: ${fixed} of ${checked} images opened so far.`;
+  if(miss)ov.summary.title=[...L.unmatched,...L.ambiguous].slice(0,30).join("\n");
+  const r=rec(),fs=L.byIndex.get(current)||[];
+  if(!r)return;
+  if(!fs.length){ov.findings.textContent=L.indices.length?"This image is not on the overlap list.":"No listed image matches this folder.";return}
+  fs.forEach((f,k)=>{
+    const st=overlapState(r,f);
+    const box=document.createElement("div");
+    box.style.cssText=`border:1px solid ${k===overlapSelected&&st.open?"#ff2bd6":"var(--border)"};border-radius:6px;padding:5px 6px;margin:4px 0;${st.open?"":"opacity:.6"}`;
+    const head=document.createElement("div");
+    head.textContent=`${overlapClassName(f.a)} / ${overlapClassName(f.b)} · IoU ${f.iou.toFixed(2)} · `+(!st.known?"loading…":st.open?"open":"fixed");
+    head.style.fontWeight="650";box.append(head);
+    for(const [side,idx,tag] of [[f.a,st.a,"A"],[f.b,st.b,"B"]]){
+      const line=document.createElement("div");line.className="row";line.style.cssText="margin:4px 0 0;flex-wrap:wrap;gap:4px";
+      const t=document.createElement("span");t.style.flex="1 1 100%";
+      t.textContent=`${tag}: ${overlapClassName(side)} · line ${side.line}`+(st.known&&idx<0?" (changed)":"");
+      const sel=document.createElement("button");sel.textContent="Select";sel.className="grow";sel.disabled=idx<0;sel.onclick=()=>selectOverlapBox(k,idx);
+      const del=document.createElement("button");del.textContent="Delete";del.className="danger grow";del.disabled=idx<0||!st.open;
+      del.title=`Delete the ${overlapClassName(side)} box and keep the other one`;del.onclick=()=>deleteOverlapBox(k,idx);
+      line.append(t,sel,del);box.append(line);
+    }
+    box.onclick=e=>{if(e.target.tagName!=="BUTTON"&&st.open){overlapSelected=k;focusOverlapBoxes([st.a,st.b]);renderOverlapPanel()}};
+    ov.findings.append(box);
+  });
+}
+function drawOverlapHighlights(x,r,s,ox,oy){
+  if(!overlapList||reviewActive||projectMode!=="detect"||!r)return;
+  const fs=overlapList.byIndex.get(current)||[];if(!fs.length)return;
+  x.save();x.font="12px system-ui";
+  fs.forEach((f,k)=>{
+    const st=overlapState(r,f);if(!st.open)return;
+    const sel=k===overlapSelected;
+    [[st.a,4,[10,5]],[st.b,9,[3,4]]].forEach(([idx,pad,dash])=>{
+      const a=r.annotations[idx];
+      x.strokeStyle=sel?"#ff2bd6":"rgba(255,43,214,.55)";x.lineWidth=sel?3:2;x.setLineDash(dash);
+      x.strokeRect(ox+a[1]*s-pad,oy+a[2]*s-pad,(a[3]-a[1])*s+2*pad,(a[4]-a[2])*s+2*pad);
+    });
+    x.setLineDash([]);
+    const A=r.annotations[st.a],B=r.annotations[st.b];
+    drawAnnotationLabel(x,`overlap ${overlapClassName(f.a)}/${overlapClassName(f.b)} IoU ${f.iou.toFixed(2)}`,
+      ox+Math.min(A[1],B[1])*s-9,oy+Math.max(A[4],B[4])*s+26,sel?"#ff2bd6":"#f9a8d4");
+  });
+  x.restore();
+}
+function closeOverlapList(){overlapList=null;ov.input.value="";refreshAll();status("Overlap list closed. All images are shown again.")}
+ov.load.onclick=()=>{ov.input.value="";ov.input.click()};
+ov.clear.onclick=closeOverlapList;
+ov.only.onchange=()=>{refreshAll();if(overlapFilterOn()&&!overlapList.byIndex.has(current)&&overlapList.indices.length)showRecord(overlapList.indices[0])};
+ov.input.onchange=async()=>{
+  const file=ov.input.files?.[0];if(!file)return;
+  try{
+    const images=parseOverlapList(await file.text(),file.name);
+    overlapList={name:file.name,images,dataset:null,byIndex:new Map(),indices:[],unmatched:[],ambiguous:[]};
+    overlapShownIndex=-1;buildOverlapIndex();refreshAll();
+    const L=overlapList;
+    if(!records.length)status(`Overlap list loaded (${images.length} images). Open the dataset folder to review them.`);
+    else if(!L.indices.length)status(`None of the ${images.length} listed images were found in this folder. Open the dataset folder the scan was run on.`);
+    else{
+      status(`Overlap list: ${L.indices.length} of ${images.length} images found. Navigation is limited to them while "Show only listed images" is ticked.`);
+      if(ov.only.checked&&!L.byIndex.has(current))showRecord(L.indices[0]);
+    }
+  }catch(e){status(`Could not read overlap list: ${e?.message||e}`)}
+};
+
 function next(){
+  if(overlapFilterOn()){const i=overlapNextIndex(current,1);if(i>=0)showRecord(i);else status("Last image on the overlap list.");return}
   if(reviewActive){const i=reviewNextIndex(current,1);if(i>=0)showRecord(i)}
   else if(current+1<records.length)showRecord(current+1);
 }
 function prev(){
+  if(overlapFilterOn()){const i=overlapNextIndex(current,-1);if(i>=0)showRecord(i);else status("First image on the overlap list.");return}
   if(reviewActive){const i=reviewNextIndex(current,-1);if(i>=0)showRecord(i)}
   else if(current>0)showRecord(current-1);
 }
@@ -2630,11 +2840,13 @@ els.nextBtn.onclick=next;els.prevBtn.onclick=prev;
 els.jumpInput.onchange=()=>{const i=+els.jumpInput.value;if(i>=0&&i<records.length)showRecord(i)};
 function renderImageList(){
   if(reviewActive)updateReviewVisible();
-  const indices=reviewActive?reviewVisibleIndices:null;
-  const rebuild=imageListDataset!==records||imageListReview!==reviewActive||
-    (reviewActive&&(indices.length!==imageListIndices.length||indices.some((v,i)=>v!==imageListIndices[i])));
+  if(overlapList&&overlapList.dataset!==records)buildOverlapIndex();
+  const overlapOn=overlapFilterOn(),listMode=reviewActive?"review":overlapOn?"overlap":"all";
+  const indices=reviewActive?reviewVisibleIndices:overlapOn?overlapList.indices:null;
+  const rebuild=imageListDataset!==records||imageListReview!==listMode||
+    (indices&&(indices.length!==imageListIndices.length||indices.some((v,i)=>v!==imageListIndices[i])));
   if(rebuild){
-    imageListDataset=records;imageListReview=reviewActive;imageListIndices=indices?[...indices]:[];
+    imageListDataset=records;imageListReview=listMode;imageListIndices=indices?[...indices]:[];
     imageListRows=new Map();
     const fragment=document.createDocumentFragment();
     const rows=indices||records.keys();
@@ -2645,7 +2857,7 @@ function renderImageList(){
       const label=document.createElement("span");label.className="ellipsis";label.textContent=r.name+(r.dirty?" *":"");
       d.append(num,label);
       let findings=null;
-      if(reviewActive){findings=document.createElement("span");findings.className="badge";findings.title="Audit findings";d.append(findings)}
+      if(listMode!=="all"){findings=document.createElement("span");findings.className="badge";findings.title=reviewActive?"Audit findings":"Overlapping pairs left";d.append(findings)}
       d.onclick=()=>showRecord(i);fragment.appendChild(d);
       imageListRows.set(i,{d,label,findings});
     }
@@ -2660,7 +2872,12 @@ function renderImageList(){
   if(reviewActive)for(const [i,row] of imageListRows){
     const n=String((reviewByIndex.get(i)||[]).length);if(row.findings.textContent!==n)row.findings.textContent=n;
   }
-  imageListSelected=current;updateReviewUI();
+  else if(overlapOn)for(const [i,row] of imageListRows){
+    const open=overlapOpenCount(i),n=open===null?String((overlapList.byIndex.get(i)||[]).length):open?String(open):"✓";
+    if(row.findings.textContent!==n)row.findings.textContent=n;
+    row.d.style.opacity=open===0?".6":"";
+  }
+  imageListSelected=current;updateReviewUI();renderOverlapPanel();
 }
 
 function refreshProgress(){
@@ -2672,6 +2889,11 @@ function refreshProgress(){
     els.jumpInput.max=Math.max(0,records.length-1);
     const done=[...reviewByIndex.keys()].filter(i=>reviewStatuses.get(records[i].name)==="reviewed").length;
     els.progressBar.style.width=reviewByIndex.size?`${100*done/reviewByIndex.size}%`:"0%";
+  }else if(overlapFilterOn()){
+    const L=overlapList.indices,pos=L.indexOf(current);
+    els.counter.textContent=`${pos>=0?pos+1:0}/${L.length} overlap images`;
+    els.jumpInput.value=Math.max(0,current);els.jumpInput.max=Math.max(0,records.length-1);
+    els.progressBar.style.width=L.length?`${100*(pos+1)/L.length}%`:"0%";
   }else{
     els.counter.textContent=records.length?`${current}/${records.length-1}`:"0/0";
     els.jumpInput.value=Math.max(0,current);
@@ -2764,6 +2986,7 @@ function toggleAddMode(){
 }
 els.addBoxBtn.onclick=toggleAddMode;
 els.showConf.onchange=()=>{savePrefs();requestDraw()};
+els.agnosticNms.onchange=()=>savePrefs();
 els.autoSave.onchange=savePrefs;
 els.simplifyTol.oninput=()=>{els.simplifyVal.textContent=String(+els.simplifyTol.value);savePrefs()};
 
@@ -3244,6 +3467,7 @@ function draw(){
   ctx.restore();
   drawAnnotationsToContext(ctx,r,s,offsetX,offsetY,true);
   drawReviewPredictions(ctx,r,s,offsetX,offsetY);
+  drawOverlapHighlights(ctx,r,s,offsetX,offsetY);
   if(projectMode==="segment"&&mode==="vertexInsert")drawVertexInsertionPreview(rect);
 
   if(marquee){
@@ -4236,6 +4460,27 @@ async function inferResults(conf=+els.conf.value,iou=+els.iou.value){
   }finally{unpinRecord(r)}
 }
 
+// Class-agnostic NMS over detection entries ({ann:[cls,x1,y1,x2,y2],score}).
+// @ultralytics/yolo runs NMS per class only, like Ultralytics with agnostic_nms=False,
+// so overlapping boxes of different classes survive any IoU threshold.
+// This keeps the highest-scoring box and drops others overlapping it by more than iou.
+function agnosticNms(entries,iou){
+  const sorted=[...entries].sort((a,b)=>b.score-a.score),kept=[];
+  const area=a=>Math.max(0,a[3]-a[1])*Math.max(0,a[4]-a[2]);
+  for(const e of sorted){
+    const a=e.ann;
+    const overlaps=kept.some(k=>{
+      const b=k.ann;
+      const w=Math.min(a[3],b[3])-Math.max(a[1],b[1]),h=Math.min(a[4],b[4])-Math.max(a[2],b[2]);
+      if(w<=0||h<=0)return false;
+      const inter=w*h;
+      return inter/Math.max(1e-9,area(a)+area(b)-inter)>iou;
+    });
+    if(!overlaps)kept.push(e);
+  }
+  return kept;
+}
+
 function detectionEntriesFromResults(results){
   const boxes=Array.isArray(results?.boxes)?results.boxes:[];
   return boxes.map(b=>({
@@ -4397,6 +4642,11 @@ async function runYoloNow(append,valid){
     let entries;
     if(projectMode==="detect"){
       entries=detectionEntriesFromResults(results);
+      if(els.agnosticNms.checked){
+        const before=entries.length;
+        entries=agnosticNms(entries,+els.iou.value);
+        if(entries.length<before)console.info(`Class-agnostic NMS removed ${before-entries.length} overlapping box(es).`);
+      }
     }else{
       entries=await segmentationEntriesFromResults(results,r);
     }
